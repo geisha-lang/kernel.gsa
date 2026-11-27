@@ -1,0 +1,270 @@
+// Strongly-typed staged eDSL for Geisha GPU/CPU kernels (`taichi.edsl`).
+// Uses Geisha's multi-parameter Open Concepts for natural `+ - * /` and unary `-`.
+
+use taichi.ir.{
+    KBuilder, ScalarTy, TyF32, TyI32, TyBool,
+    UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
+    AtomicOp, AtomAdd, AtomMin, AtomMax,
+    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
+    RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf, RvLoadShared,
+    Stmt, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier,
+    emitLet, emitStmt, allocVarId, addScalarF32, addSharedDecl, builderPushBlock, builderPopBlock
+}
+
+// ============================================================================
+// Typed Scalar Expressions
+// ============================================================================
+
+pub data ExprF { b: KBuilder, id: Int }
+pub data ExprI { b: KBuilder, id: Int }
+pub data ExprB { b: KBuilder, id: Int }
+
+// Lift a runtime float into a uniform scalar slot (zero kernel recompile when value changes!)
+pub def f32(b: KBuilder, v: Float): ExprF = {
+    let slot = addScalarF32(b, floatToF32(v));
+    ExprF { b: b, id: emitLet(b, TyF32, RvScalarF32(slot)) }
+}
+
+// Compile-time int literal (best for small loop bounds, strides, shifts)
+pub def i32(b: KBuilder, v: Int): ExprI =
+    ExprI { b: b, id: emitLet(b, TyI32, RvLitI32(v)) }
+
+// Lift a runtime int into a uniform scalar slot (zero kernel recompile when grid/size changes!)
+pub def paramI32(b: KBuilder, v: Int): ExprI = {
+    let slot = addScalarF32(b, floatToF32(intToFloat(v)));
+    ExprI { b: b, id: emitLet(b, TyI32, RvScalarI32(slot)) }
+}
+
+pub def boolLit(b: KBuilder, v: Bool): ExprB =
+    ExprB { b: b, id: emitLet(b, TyBool, RvLitBool(v)) }
+
+// Thread / block / grid intrinsics
+pub def threadId(b: KBuilder): ExprI = ExprI { b: b, id: emitLet(b, TyI32, RvThreadId) }
+pub def blockId(b: KBuilder): ExprI  = ExprI { b: b, id: emitLet(b, TyI32, RvBlockId) }
+pub def localId(b: KBuilder): ExprI  = ExprI { b: b, id: emitLet(b, TyI32, RvLocalId) }
+pub def gridDim(b: KBuilder): ExprI  = ExprI { b: b, id: emitLet(b, TyI32, RvGridDim) }
+pub def blockDim(b: KBuilder): ExprI = ExprI { b: b, id: emitLet(b, TyI32, RvBlockDim) }
+
+// ============================================================================
+// Arithmetic Open Concept Instances
+// ============================================================================
+
+def binF(op: BinOp, a: ExprF, c: ExprF): ExprF =
+    ExprF { b: a.b, id: emitLet(a.b, TyF32, RvBinary(op, a.id, c.id)) }
+
+def binI(op: BinOp, a: ExprI, c: ExprI): ExprI =
+    ExprI { b: a.b, id: emitLet(a.b, TyI32, RvBinary(op, a.id, c.id)) }
+
+def cmpF(op: BinOp, a: ExprF, c: ExprF): ExprB =
+    ExprB { b: a.b, id: emitLet(a.b, TyBool, RvBinary(op, a.id, c.id)) }
+
+def cmpI(op: BinOp, a: ExprI, c: ExprI): ExprB =
+    ExprB { b: a.b, id: emitLet(a.b, TyBool, RvBinary(op, a.id, c.id)) }
+
+pub instance Add ExprF ExprF ExprF { def (+)(a: ExprF, c: ExprF): ExprF = binF(OpAdd, a, c) }
+pub instance Sub ExprF ExprF ExprF { def (-)(a: ExprF, c: ExprF): ExprF = binF(OpSub, a, c) }
+pub instance Mul ExprF ExprF ExprF { def (*)(a: ExprF, c: ExprF): ExprF = binF(OpMul, a, c) }
+pub instance Div ExprF ExprF ExprF { def (/)(a: ExprF, c: ExprF): ExprF = binF(OpDiv, a, c) }
+pub instance Neg ExprF { def neg(a: ExprF): ExprF = ExprF { b: a.b, id: emitLet(a.b, TyF32, RvUnary(OpNeg, a.id)) } }
+
+pub instance Add ExprI ExprI ExprI { def (+)(a: ExprI, c: ExprI): ExprI = binI(OpAdd, a, c) }
+pub instance Sub ExprI ExprI ExprI { def (-)(a: ExprI, c: ExprI): ExprI = binI(OpSub, a, c) }
+pub instance Mul ExprI ExprI ExprI { def (*)(a: ExprI, c: ExprI): ExprI = binI(OpMul, a, c) }
+pub instance Div ExprI ExprI ExprI { def (/)(a: ExprI, c: ExprI): ExprI = binI(OpDiv, a, c) }
+pub instance Neg ExprI { def neg(a: ExprI): ExprI = ExprI { b: a.b, id: emitLet(a.b, TyI32, RvUnary(OpNeg, a.id)) } }
+
+pub def modI(a: ExprI, c: ExprI): ExprI = binI(OpMod, a, c)
+pub def bitAnd(a: ExprI, c: ExprI): ExprI = binI(OpBitAnd, a, c)
+pub def bitOr(a: ExprI, c: ExprI): ExprI = binI(OpBitOr, a, c)
+pub def bitXor(a: ExprI, c: ExprI): ExprI = binI(OpBitXor, a, c)
+pub def shlI(a: ExprI, c: ExprI): ExprI = binI(OpShl, a, c)
+pub def shrI(a: ExprI, c: ExprI): ExprI = binI(OpShr, a, c)
+
+// ============================================================================
+// Comparisons, Logic, Select & Math
+// ============================================================================
+
+pub def ltF(a: ExprF, c: ExprF): ExprB = cmpF(OpLt, a, c)
+pub def leF(a: ExprF, c: ExprF): ExprB = cmpF(OpLe, a, c)
+pub def gtF(a: ExprF, c: ExprF): ExprB = cmpF(OpGt, a, c)
+pub def geF(a: ExprF, c: ExprF): ExprB = cmpF(OpGe, a, c)
+pub def eqF(a: ExprF, c: ExprF): ExprB = cmpF(OpEq, a, c)
+pub def neF(a: ExprF, c: ExprF): ExprB = cmpF(OpNe, a, c)
+
+pub def ltI(a: ExprI, c: ExprI): ExprB = cmpI(OpLt, a, c)
+pub def leI(a: ExprI, c: ExprI): ExprB = cmpI(OpLe, a, c)
+pub def gtI(a: ExprI, c: ExprI): ExprB = cmpI(OpGt, a, c)
+pub def geI(a: ExprI, c: ExprI): ExprB = cmpI(OpGe, a, c)
+pub def eqI(a: ExprI, c: ExprI): ExprB = cmpI(OpEq, a, c)
+pub def neI(a: ExprI, c: ExprI): ExprB = cmpI(OpNe, a, c)
+
+pub def andB(a: ExprB, c: ExprB): ExprB =
+    ExprB { b: a.b, id: emitLet(a.b, TyBool, RvBinary(OpAnd, a.id, c.id)) }
+pub def orB(a: ExprB, c: ExprB): ExprB =
+    ExprB { b: a.b, id: emitLet(a.b, TyBool, RvBinary(OpOr, a.id, c.id)) }
+pub def notB(a: ExprB): ExprB =
+    ExprB { b: a.b, id: emitLet(a.b, TyBool, RvUnary(OpNot, a.id)) }
+
+pub def selectF(cond: ExprB, t: ExprF, e: ExprF): ExprF =
+    ExprF { b: cond.b, id: emitLet(cond.b, TyF32, RvSelect(cond.id, t.id, e.id)) }
+pub def selectI(cond: ExprB, t: ExprI, e: ExprI): ExprI =
+    ExprI { b: cond.b, id: emitLet(cond.b, TyI32, RvSelect(cond.id, t.id, e.id)) }
+
+def unF(op: UnaryOp, x: ExprF): ExprF =
+    ExprF { b: x.b, id: emitLet(x.b, TyF32, RvUnary(op, x.id)) }
+
+pub def kAbs(x: ExprF): ExprF   = unF(OpAbs, x)
+pub def kSqrt(x: ExprF): ExprF  = unF(OpSqrt, x)
+pub def kRsqrt(x: ExprF): ExprF = unF(OpRsqrt, x)
+pub def kExp(x: ExprF): ExprF   = unF(OpExp, x)
+pub def kLog(x: ExprF): ExprF   = unF(OpLog, x)
+pub def kSin(x: ExprF): ExprF   = unF(OpSin, x)
+pub def kCos(x: ExprF): ExprF   = unF(OpCos, x)
+pub def kTanh(x: ExprF): ExprF  = unF(OpTanh, x)
+pub def kFloor(x: ExprF): ExprF = unF(OpFloor, x)
+pub def kCeil(x: ExprF): ExprF  = unF(OpCeil, x)
+pub def kMinF(a: ExprF, c: ExprF): ExprF = binF(OpMin, a, c)
+pub def kMaxF(a: ExprF, c: ExprF): ExprF = binF(OpMax, a, c)
+pub def kMinI(a: ExprI, c: ExprI): ExprI = binI(OpMin, a, c)
+pub def kMaxI(a: ExprI, c: ExprI): ExprI = binI(OpMax, a, c)
+pub def kClampF(x: ExprF, lo: ExprF, hi: ExprF): ExprF = kMinF(kMaxF(x, lo), hi)
+
+pub def i2f(x: ExprI): ExprF = ExprF { b: x.b, id: emitLet(x.b, TyF32, RvUnary(OpI2F, x.id)) }
+pub def f2i(x: ExprF): ExprI = ExprI { b: x.b, id: emitLet(x.b, TyI32, RvUnary(OpF2I, x.id)) }
+
+// ============================================================================
+// Mutable Local Variables (Alloca / Load / Store)
+// ============================================================================
+
+pub data VarF { b: KBuilder, varId: Int }
+pub data VarI { b: KBuilder, varId: Int }
+
+pub def varNewF(init: ExprF): VarF = {
+    let vid = allocVarId(init.b);
+    emitStmt(init.b, SAlloca(vid, TyF32, init.id));
+    VarF { b: init.b, varId: vid }
+}
+
+pub def varGetF(v: VarF): ExprF =
+    ExprF { b: v.b, id: emitLet(v.b, TyF32, RvLoadLocal(v.varId)) }
+
+pub def varSetF(v: VarF, val: ExprF): Void =
+    emitStmt(v.b, SStoreLocal(v.varId, val.id))
+
+pub def varAddF(v: VarF, delta: ExprF): Void =
+    varSetF(v, varGetF(v) + delta)
+
+pub def varNewI(init: ExprI): VarI = {
+    let vid = allocVarId(init.b);
+    emitStmt(init.b, SAlloca(vid, TyI32, init.id));
+    VarI { b: init.b, varId: vid }
+}
+
+pub def varGetI(v: VarI): ExprI =
+    ExprI { b: v.b, id: emitLet(v.b, TyI32, RvLoadLocal(v.varId)) }
+
+pub def varSetI(v: VarI, val: ExprI): Void =
+    emitStmt(v.b, SStoreLocal(v.varId, val.id))
+
+// ============================================================================
+// Threadgroup / Shared Memory & Barrier
+// ============================================================================
+
+pub data SharedF { b: KBuilder, slot: Int, len: Int }
+pub data SharedI { b: KBuilder, slot: Int, len: Int }
+
+pub def sharedNewF(b: KBuilder, len: Int): SharedF = {
+    let slot = addSharedDecl(b, TyF32, len);
+    SharedF { b: b, slot: slot, len: len }
+}
+
+pub def sharedNewI(b: KBuilder, len: Int): SharedI = {
+    let slot = addSharedDecl(b, TyI32, len);
+    SharedI { b: b, slot: slot, len: len }
+}
+
+pub def sharedReadF(sh: SharedF, idx: ExprI): ExprF =
+    ExprF { b: sh.b, id: emitLet(sh.b, TyF32, RvLoadShared(sh.slot, TyF32, idx.id)) }
+
+pub def sharedWriteF(sh: SharedF, idx: ExprI, val: ExprF): Void =
+    emitStmt(sh.b, SStoreShared(sh.slot, TyF32, idx.id, val.id))
+
+pub def sharedReadI(sh: SharedI, idx: ExprI): ExprI =
+    ExprI { b: sh.b, id: emitLet(sh.b, TyI32, RvLoadShared(sh.slot, TyI32, idx.id)) }
+
+pub def sharedWriteI(sh: SharedI, idx: ExprI, val: ExprI): Void =
+    emitStmt(sh.b, SStoreShared(sh.slot, TyI32, idx.id, val.id))
+
+pub def barrier(b: KBuilder): Void = {
+    cellSet(b.hasBarrier, true);
+    emitStmt(b, SBarrier)
+}
+
+// ============================================================================
+// Structured Control Flow Combinators
+// ============================================================================
+
+pub def ifThen(cond: ExprB, thenFn: () -> Void): Void = {
+    let b = cond.b;
+    let _ = builderPushBlock(b);
+    thenFn();
+    let thenStmts = builderPopBlock(b);
+    emitStmt(b, SIf(cond.id, thenStmts, std.vec.vecNew()))
+}
+
+pub def ifThenElse(cond: ExprB, thenFn: () -> Void, elseFn: () -> Void): Void = {
+    let b = cond.b;
+    let _ = builderPushBlock(b);
+    thenFn();
+    let thenStmts = builderPopBlock(b);
+    let _ = builderPushBlock(b);
+    elseFn();
+    let elseStmts = builderPopBlock(b);
+    emitStmt(b, SIf(cond.id, thenStmts, elseStmts))
+}
+
+pub def forRangeStep(b: KBuilder, lo: ExprI, hi: ExprI, step: ExprI, bodyFn: (ExprI) -> Void): Void = {
+    let ivVar = allocVarId(b);
+    let _ = builderPushBlock(b);
+    let ivExpr = ExprI { b: b, id: emitLet(b, TyI32, RvLoadLocal(ivVar)) };
+    bodyFn(ivExpr);
+    let bodyStmts = builderPopBlock(b);
+    emitStmt(b, SFor(ivVar, lo.id, hi.id, step.id, bodyStmts))
+}
+
+pub def forRange(b: KBuilder, lo: ExprI, hi: ExprI, bodyFn: (ExprI) -> Void): Void =
+    forRangeStep(b, lo, hi, i32(b, 1), bodyFn)
+
+pub def whileLoop(b: KBuilder, condFn: () -> ExprB, bodyFn: () -> Void): Void = {
+    let _ = builderPushBlock(b);
+    let c = condFn();
+    let condStmts = builderPopBlock(b);
+    let _ = builderPushBlock(b);
+    bodyFn();
+    let bodyStmts = builderPopBlock(b);
+    emitStmt(b, SWhile(condStmts, c.id, bodyStmts))
+}
+
+// ============================================================================
+// Raw Buffer Slot Primitives (used by `taichi.field`)
+// ============================================================================
+
+pub def bufReadF(b: KBuilder, slot: Int, idx: ExprI): ExprF =
+    ExprF { b: b, id: emitLet(b, TyF32, RvLoadBuf(slot, TyF32, idx.id)) }
+
+pub def bufWriteF(b: KBuilder, slot: Int, idx: ExprI, val: ExprF): Void =
+    emitStmt(b, SStoreBuf(slot, TyF32, idx.id, val.id))
+
+pub def bufAtomicAddF(b: KBuilder, slot: Int, idx: ExprI, val: ExprF): Void =
+    emitStmt(b, SAtomic(AtomAdd, slot, TyF32, idx.id, val.id))
+
+pub def bufReadI(b: KBuilder, slot: Int, idx: ExprI): ExprI =
+    ExprI { b: b, id: emitLet(b, TyI32, RvLoadBuf(slot, TyI32, idx.id)) }
+
+pub def bufWriteI(b: KBuilder, slot: Int, idx: ExprI, val: ExprI): Void =
+    emitStmt(b, SStoreBuf(slot, TyI32, idx.id, val.id))
+
+pub def bufAtomicAddI(b: KBuilder, slot: Int, idx: ExprI, val: ExprI): Void =
+    emitStmt(b, SAtomic(AtomAdd, slot, TyI32, idx.id, val.id))

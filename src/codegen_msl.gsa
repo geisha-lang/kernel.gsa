@@ -1,0 +1,269 @@
+// Apple Metal Shading Language (MSL) Codegen (`taichi.codegen_msl`).
+// Lowers structured SSA `KernelIR` directly into runtime-compiled MSL compute shaders.
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecLen, vecGet}
+use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
+use std.str.intToStr
+use taichi.ir.{
+    KernelIR, LaunchMode, LaunchElements, LaunchBlocks,
+    ScalarTy, TyF32, TyI32, TyBool,
+    UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
+    AtomicOp, AtomAdd, AtomMin, AtomMax,
+    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitF32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
+    RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf, RvLoadShared,
+    Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier
+}
+
+def mslTy(ty: ScalarTy): String = match ty {
+    TyF32 -> "float",
+    TyI32 -> "int",
+    TyBool -> "bool",
+}
+
+def pushIndent(sb: StringBuf, depth: Int): Void = {
+    let i = cellNew(0);
+    while (cellGet(i) < depth) {
+        bufPushStr(sb, "  ");
+        cellSet(i, cellGet(i) + 1)
+    }
+}
+
+def emitMslRVal(sb: StringBuf, rv: RVal): Void = match rv {
+    RvScalarF32(s) -> { bufPushStr(sb, "sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "]") },
+    RvScalarI32(s) -> { bufPushStr(sb, "int(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
+    RvLitI32(v) -> bufPushStr(sb, intToStr(v)),
+    RvLitF32(s) -> { bufPushStr(sb, "sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "]") },
+    RvLitBool(v) -> bufPushStr(sb, if (v) "true" else "false"),
+    RvThreadId -> bufPushStr(sb, "int(gs_tid)"),
+    RvBlockId -> bufPushStr(sb, "int(gs_bid)"),
+    RvLocalId -> bufPushStr(sb, "int(gs_lid)"),
+    RvGridDim -> bufPushStr(sb, "int(dims[0])"),
+    RvBlockDim -> bufPushStr(sb, "int(dims[1])"),
+    RvUnary(op, a) -> {
+        let va = "v" + intToStr(a);
+        match op {
+            OpNeg -> { bufPushStr(sb, "(-"); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpAbs -> { bufPushStr(sb, "fabs("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpSqrt -> { bufPushStr(sb, "sqrt("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpRsqrt -> { bufPushStr(sb, "rsqrt("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpExp -> { bufPushStr(sb, "exp("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpLog -> { bufPushStr(sb, "log("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpSin -> { bufPushStr(sb, "sin("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpCos -> { bufPushStr(sb, "cos("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpTanh -> { bufPushStr(sb, "tanh("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpFloor -> { bufPushStr(sb, "floor("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpCeil -> { bufPushStr(sb, "ceil("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpI2F -> { bufPushStr(sb, "float("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpF2I -> { bufPushStr(sb, "int("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpNot -> { bufPushStr(sb, "(!"); bufPushStr(sb, va); bufPushStr(sb, ")") },
+        }
+    },
+    RvBinary(op, a, b) -> {
+        let va = "v" + intToStr(a);
+        let vb = "v" + intToStr(b);
+        match op {
+            OpMin -> { bufPushStr(sb, "min("); bufPushStr(sb, va); bufPushStr(sb, ", "); bufPushStr(sb, vb); bufPushStr(sb, ")") },
+            OpMax -> { bufPushStr(sb, "max("); bufPushStr(sb, va); bufPushStr(sb, ", "); bufPushStr(sb, vb); bufPushStr(sb, ")") },
+            _ -> {
+                let sym = match op {
+                    OpAdd -> " + ",
+                    OpSub -> " - ",
+                    OpMul -> " * ",
+                    OpDiv -> " / ",
+                    OpMod -> " % ",
+                    OpLt -> " < ",
+                    OpLe -> " <= ",
+                    OpGt -> " > ",
+                    OpGe -> " >= ",
+                    OpEq -> " == ",
+                    OpNe -> " != ",
+                    OpAnd -> " && ",
+                    OpOr -> " || ",
+                    OpBitAnd -> " & ",
+                    OpBitOr -> " | ",
+                    OpBitXor -> " ^ ",
+                    OpShl -> " << ",
+                    OpShr -> " >> ",
+                    _ -> " + ",
+                };
+                bufPushStr(sb, "("); bufPushStr(sb, va); bufPushStr(sb, sym); bufPushStr(sb, vb); bufPushStr(sb, ")")
+            },
+        }
+    },
+    RvSelect(c, t, e) -> {
+        bufPushStr(sb, "(v"); bufPushStr(sb, intToStr(c));
+        bufPushStr(sb, " ? v"); bufPushStr(sb, intToStr(t));
+        bufPushStr(sb, " : v"); bufPushStr(sb, intToStr(e)); bufPushStr(sb, ")")
+    },
+    RvLoadLocal(vid) -> { bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid)) },
+    RvLoadBuf(slot, _, idx) -> {
+        bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
+        bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "]")
+    },
+    RvLoadShared(slot, _, idx) -> {
+        bufPushStr(sb, "sh"); bufPushStr(sb, intToStr(slot));
+        bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "]")
+    },
+}
+
+def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
+    let n = vecLen(stmts);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        match vecGet(stmts, cellGet(i)) {
+            Some(st) -> match st {
+                SLet(id, ty, rv) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, mslTy(ty)); bufPushStr(sb, " v"); bufPushStr(sb, intToStr(id));
+                    bufPushStr(sb, " = "); emitMslRVal(sb, rv); bufPushStr(sb, ";\n")
+                },
+                SAlloca(vid, ty, initId) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, mslTy(ty)); bufPushStr(sb, " l"); bufPushStr(sb, intToStr(vid));
+                    bufPushStr(sb, " = v"); bufPushStr(sb, intToStr(initId)); bufPushStr(sb, ";\n")
+                },
+                SStoreLocal(vid, valId) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid));
+                    bufPushStr(sb, " = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
+                },
+                SStoreBuf(slot, _, idx, valId) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
+                    bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
+                    bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
+                },
+                SStoreShared(slot, _, idx, valId) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "sh"); bufPushStr(sb, intToStr(slot));
+                    bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
+                    bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
+                },
+                SAtomic(op, slot, ty, idx, valId) -> {
+                    pushIndent(sb, depth);
+                    match (op, ty) {
+                        (AtomAdd, TyF32) -> {
+                            bufPushStr(sb, "gs_atomic_add_f32(&b"); bufPushStr(sb, intToStr(slot));
+                            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
+                            bufPushStr(sb, "], v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n")
+                        },
+                        (AtomAdd, TyI32) -> {
+                            bufPushStr(sb, "atomic_fetch_add_explicit(reinterpret_cast<device atomic_int*>(&b");
+                            bufPushStr(sb, intToStr(slot));
+                            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
+                            bufPushStr(sb, "]), v"); bufPushStr(sb, intToStr(valId));
+                            bufPushStr(sb, ", memory_order_relaxed);\n")
+                        },
+                        _ -> {
+                            bufPushStr(sb, "gs_atomic_add_f32(&b"); bufPushStr(sb, intToStr(slot));
+                            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
+                            bufPushStr(sb, "], v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n")
+                        },
+                    }
+                },
+                SIf(c, tb, eb) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "if (v"); bufPushStr(sb, intToStr(c)); bufPushStr(sb, ") {\n");
+                    emitMslStmts(sb, tb, depth + 1);
+                    if (vecLen(eb) > 0) {
+                        pushIndent(sb, depth);
+                        bufPushStr(sb, "} else {\n");
+                        emitMslStmts(sb, eb, depth + 1);
+                        pushIndent(sb, depth);
+                        bufPushStr(sb, "}\n")
+                    } else {
+                        pushIndent(sb, depth);
+                        bufPushStr(sb, "}\n")
+                    }
+                },
+                SFor(iv, lo, hi, step, body) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "for (int l"); bufPushStr(sb, intToStr(iv));
+                    bufPushStr(sb, " = v"); bufPushStr(sb, intToStr(lo));
+                    bufPushStr(sb, "; l"); bufPushStr(sb, intToStr(iv));
+                    bufPushStr(sb, " < v"); bufPushStr(sb, intToStr(hi));
+                    bufPushStr(sb, "; l"); bufPushStr(sb, intToStr(iv));
+                    bufPushStr(sb, " += v"); bufPushStr(sb, intToStr(step));
+                    bufPushStr(sb, ") {\n");
+                    emitMslStmts(sb, body, depth + 1);
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "}\n")
+                },
+                SWhile(cs, cv, body) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "while (true) {\n");
+                    emitMslStmts(sb, cs, depth + 1);
+                    pushIndent(sb, depth + 1);
+                    bufPushStr(sb, "if (!v"); bufPushStr(sb, intToStr(cv)); bufPushStr(sb, ") break;\n");
+                    emitMslStmts(sb, body, depth + 1);
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "}\n")
+                },
+                SBarrier -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+                },
+            },
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    }
+}
+
+pub def emitMslKernel(ir: KernelIR): String = {
+    let sb = bufNew();
+    bufPushStr(sb, "#include <metal_stdlib>\nusing namespace metal;\n");
+    bufPushStr(sb, "static inline void gs_atomic_add_f32(device float* ptr, float val) {\n");
+    bufPushStr(sb, "  device atomic_uint* addr = reinterpret_cast<device atomic_uint*>(ptr);\n");
+    bufPushStr(sb, "  uint expected = atomic_load_explicit(addr, memory_order_relaxed);\n");
+    bufPushStr(sb, "  while (true) {\n");
+    bufPushStr(sb, "    uint next_u = as_type<uint>(as_type<float>(expected) + val);\n");
+    bufPushStr(sb, "    if (atomic_compare_exchange_weak_explicit(addr, &expected, next_u, memory_order_relaxed, memory_order_relaxed)) break;\n");
+    bufPushStr(sb, "  }\n}\n\n");
+    bufPushStr(sb, "kernel void k_main(\n");
+    let nb = vecLen(ir.bufTys);
+    let i = cellNew(0);
+    while (cellGet(i) < nb) {
+        let idx = cellGet(i);
+        let bty = match vecGet(ir.bufTys, idx) {
+            Some(t) -> mslTy(t),
+            None -> "float",
+        };
+        bufPushStr(sb, "  device "); bufPushStr(sb, bty);
+        bufPushStr(sb, "* b"); bufPushStr(sb, intToStr(idx));
+        bufPushStr(sb, " [[buffer("); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, ")]],\n");
+        cellSet(i, idx + 1)
+    };
+    bufPushStr(sb, "  constant float* sc [[buffer("); bufPushStr(sb, intToStr(nb)); bufPushStr(sb, ")]],\n");
+    bufPushStr(sb, "  constant int* dims [[buffer("); bufPushStr(sb, intToStr(nb + 1)); bufPushStr(sb, ")]],\n");
+    bufPushStr(sb, "  uint gs_tid [[thread_position_in_grid]],\n");
+    bufPushStr(sb, "  uint gs_bid [[threadgroup_position_in_grid]],\n");
+    bufPushStr(sb, "  uint gs_lid [[thread_position_in_threadgroup]]) {\n");
+
+    match ir.launchMode {
+        LaunchElements -> bufPushStr(sb, "  if (int(gs_tid) >= dims[0]) return;\n"),
+        LaunchBlocks(_) -> bufPushStr(sb, "  if (int(gs_bid) >= dims[0]) return;\n"),
+    };
+
+    // Declare threadgroup shared memory arrays
+    let ns = vecLen(ir.sharedDecls);
+    let j = cellNew(0);
+    while (cellGet(j) < ns) {
+        match vecGet(ir.sharedDecls, cellGet(j)) {
+            Some(d) -> {
+                bufPushStr(sb, "  threadgroup "); bufPushStr(sb, mslTy(d.ty));
+                bufPushStr(sb, " sh"); bufPushStr(sb, intToStr(d.sharedId));
+                bufPushStr(sb, "["); bufPushStr(sb, intToStr(d.len)); bufPushStr(sb, "];\n")
+            },
+            None -> (),
+        };
+        cellSet(j, cellGet(j) + 1)
+    };
+
+    emitMslStmts(sb, ir.body, 1);
+    bufPushStr(sb, "}\n");
+    bufToString(sb)
+}

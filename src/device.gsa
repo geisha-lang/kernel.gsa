@@ -1,0 +1,75 @@
+// Compute Device & Unified Memory Buffer (`taichi.device`).
+
+use std.generic
+use std.option.{Option, Some, None}
+use taichi.metal.{metalAvailable, metalAllocShared, metalSync}
+
+pub data Device : Eq {
+    Cpu,
+    Metal(Int),
+}
+
+pub def isMetal(dev: Device): Bool = match dev {
+    Metal(_) -> true,
+    Cpu -> false,
+}
+
+pub def autoDevice(): Device =
+    if (metalAvailable()) Metal(0) else Cpu
+
+pub def syncDevice(dev: Device): Void = match dev {
+    Metal(_) -> metalSync(),
+    Cpu -> (),
+}
+
+// Raw typed 32-bit element buffer (Unified Memory on Metal, GC-managed ForeignPtr on CPU).
+pub data RawBuf {
+    dev: Device,
+    len: Int,               // number of 32-bit elements (f32 or i32)
+    cpuPtr: ForeignPtr,
+    gpuOwner: Option ForeignPtr,
+}
+
+pub def rawBufNew(dev: Device, len: Int): RawBuf = {
+    let n = if (len > 0) len else 1;
+    let nbytes = intToI64(n) * intToI64(4);
+    let (cpuFp, gpuOpt) = match dev {
+        Metal(_) -> metalAllocShared(nbytes),
+        Cpu -> (foreignPtrAlloc(nbytes), None),
+    };
+    let buf = RawBuf { dev: dev, len: n, cpuPtr: cpuFp, gpuOwner: gpuOpt };
+    rawBufZero(buf);
+    buf
+}
+
+pub def rawBufZero(buf: RawBuf): Void = {
+    syncDevice(buf.dev);
+    withForeignPtr(buf.cpuPtr, (sp) -> {
+        let i = cellNew(0);
+        while (cellGet(i) < buf.len) {
+            let idx = cellGet(i);
+            scopedPtrWriteI32Le(sp, idx * 4, 0);
+            cellSet(i, idx + 1)
+        }
+    })
+}
+
+pub def rawBufGetF32(buf: RawBuf, idx: Int): Float = {
+    syncDevice(buf.dev);
+    withForeignPtr(buf.cpuPtr, (sp) -> f32ToFloat(scopedPtrReadF32Le(sp, idx * 4)))
+}
+
+pub def rawBufSetF32(buf: RawBuf, idx: Int, val: Float): Void = {
+    syncDevice(buf.dev);
+    withForeignPtr(buf.cpuPtr, (sp) -> scopedPtrWriteF32Le(sp, idx * 4, floatToF32(val)))
+}
+
+pub def rawBufGetI32(buf: RawBuf, idx: Int): Int = {
+    syncDevice(buf.dev);
+    withForeignPtr(buf.cpuPtr, (sp) -> scopedPtrReadI32Le(sp, idx * 4))
+}
+
+pub def rawBufSetI32(buf: RawBuf, idx: Int, val: Int): Void = {
+    syncDevice(buf.dev);
+    withForeignPtr(buf.cpuPtr, (sp) -> scopedPtrWriteI32Le(sp, idx * 4, val))
+}

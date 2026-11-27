@@ -1,0 +1,435 @@
+// Structured SSA Kernel IR (`taichi.ir`).
+//
+// Design:
+// - Structured control flow (SIf / SFor / SWhile / SBarrier) -> 1:1 lowering to MSL, CUDA C, C11, WGSL
+// - Shape-Agnostic & Scalar-Lifted: runtime scalars live in uniform `sc[]` slots (zero recompile on value change!)
+// - Content-addressed topology signature (`sha256Hex`) for instant pipeline & dylib caching
+
+use std.generic
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
+use std.str.intToStr
+use std.sha256.sha256Hex
+
+pub data ScalarTy : Eq {
+    TyF32,
+    TyI32,
+    TyBool,
+}
+
+pub data UnaryOp : Eq {
+    OpNeg,
+    OpAbs,
+    OpSqrt,
+    OpRsqrt,
+    OpExp,
+    OpLog,
+    OpSin,
+    OpCos,
+    OpTanh,
+    OpFloor,
+    OpCeil,
+    OpI2F,
+    OpF2I,
+    OpNot,
+}
+
+pub data BinOp : Eq {
+    OpAdd,
+    OpSub,
+    OpMul,
+    OpDiv,
+    OpMod,
+    OpLt,
+    OpLe,
+    OpGt,
+    OpGe,
+    OpEq,
+    OpNe,
+    OpAnd,
+    OpOr,
+    OpMin,
+    OpMax,
+    OpBitAnd,
+    OpBitOr,
+    OpBitXor,
+    OpShl,
+    OpShr,
+}
+
+pub data AtomicOp : Eq {
+    AtomAdd,
+    AtomMin,
+    AtomMax,
+}
+
+pub data RVal {
+    RvScalarF32(Int),                   // uniform sc[slot] as f32
+    RvScalarI32(Int),                   // uniform sc[slot] bitcast/int as i32
+    RvLitI32(Int),                      // compile-time int literal (strides, static bounds)
+    RvLitF32(Int),                      // compile-time f32 constant (stored in uniform slot; alias)
+    RvLitBool(Bool),
+    RvThreadId,                         // global 1D thread index
+    RvBlockId,                          // threadgroup / block index
+    RvLocalId,                          // thread index within threadgroup
+    RvGridDim,                          // dims[0]: total elements (LaunchElements) or num blocks (LaunchBlocks)
+    RvBlockDim,                         // dims[1]: threads per threadgroup
+    RvUnary(UnaryOp, Int),
+    RvBinary(BinOp, Int, Int),
+    RvSelect(Int, Int, Int),
+    RvLoadLocal(Int),                   // load from SAlloca(varId)
+    RvLoadBuf(Int, ScalarTy, Int),      // bufSlot, elemTy, linearIdxId
+    RvLoadShared(Int, ScalarTy, Int),   // sharedSlot, elemTy, idxId
+}
+
+pub data Stmt {
+    SLet(Int, ScalarTy, RVal),
+    SAlloca(Int, ScalarTy, Int),                  // varId, ty, initValId
+    SStoreLocal(Int, Int),                        // varId, valId
+    SStoreBuf(Int, ScalarTy, Int, Int),           // bufSlot, elemTy, linearIdxId, valId
+    SStoreShared(Int, ScalarTy, Int, Int),        // sharedSlot, elemTy, idxId, valId
+    SAtomic(AtomicOp, Int, ScalarTy, Int, Int),   // op, bufSlot, elemTy, linearIdxId, valId
+    SIf(Int, Vec Stmt, Vec Stmt),                 // condId, thenStmts, elseStmts
+    SFor(Int, Int, Int, Int, Vec Stmt),           // ivVarId, loId, hiId, stepId, body
+    SWhile(Vec Stmt, Int, Vec Stmt),              // condStmts, condValId, body
+    SBarrier,                                     // threadgroup_barrier / CPU phase barrier
+}
+
+pub data SharedDecl {
+    sharedId: Int,
+    ty: ScalarTy,
+    len: Int,
+}
+
+pub data LaunchMode : Eq {
+    LaunchElements,        // 1D element-parallel (auto grid/block)
+    LaunchBlocks(Int),     // explicit threadgroup size (for sharedMem + barrier kernels)
+}
+
+pub data KernelIR {
+    name: String,
+    launchMode: LaunchMode,
+    bufTys: Vec ScalarTy,
+    sharedDecls: Vec SharedDecl,
+    numScalars: Int,
+    hasBarrier: Bool,
+    body: Vec Stmt,
+    signature: String,
+}
+
+// Mutable IR builder used during eDSL tracing.
+pub data KBuilder {
+    name: String,
+    launchMode: LaunchMode,
+    nextId: Cell Int,
+    nextVar: Cell Int,
+    bufTys: Vec ScalarTy,
+    sharedDecls: Vec SharedDecl,
+    scalars: Vec Float32,
+    hasBarrier: Cell Bool,
+    blockStack: Vec (Vec Stmt),
+}
+
+pub def builderNew(name: String, mode: LaunchMode): KBuilder = {
+    let root: Vec Stmt = vecNew();
+    let stack: Vec (Vec Stmt) = vecNew();
+    vecPush(stack, root);
+    KBuilder {
+        name: name,
+        launchMode: mode,
+        nextId: cellNew(0),
+        nextVar: cellNew(0),
+        bufTys: vecNew(),
+        sharedDecls: vecNew(),
+        scalars: vecNew(),
+        hasBarrier: cellNew(false),
+        blockStack: stack,
+    }
+}
+
+pub def builderCurrentBlock(b: KBuilder): Vec Stmt = {
+    let n = vecLen(b.blockStack);
+    match vecGet(b.blockStack, n - 1) {
+        Some(blk) -> blk,
+        None -> vecNew(),
+    }
+}
+
+pub def builderPushBlock(b: KBuilder): Vec Stmt = {
+    let blk: Vec Stmt = vecNew();
+    vecPush(b.blockStack, blk);
+    blk
+}
+
+// Pop top block from blockStack (rebuild Vec without last element since std.vec has no pop).
+// We keep a shallow stack (nesting depth <= 16), so copying pointers is O(depth).
+pub def builderPopBlock(b: KBuilder): Vec Stmt = {
+    let n = vecLen(b.blockStack);
+    let top = match vecGet(b.blockStack, n - 1) {
+        Some(blk) -> blk,
+        None -> vecNew(),
+    };
+    let kept: Vec (Vec Stmt) = vecNew();
+    let i = cellNew(0);
+    while (cellGet(i) < n - 1) {
+        match vecGet(b.blockStack, cellGet(i)) {
+            Some(blk) -> vecPush(kept, blk),
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    // Copy back into b.blockStack
+    std.vec.vecClear(b.blockStack);
+    let j = cellNew(0);
+    while (cellGet(j) < vecLen(kept)) {
+        match vecGet(kept, cellGet(j)) {
+            Some(blk) -> vecPush(b.blockStack, blk),
+            None -> (),
+        };
+        cellSet(j, cellGet(j) + 1)
+    };
+    top
+}
+
+pub def emitStmt(b: KBuilder, st: Stmt): Void =
+    vecPush(builderCurrentBlock(b), st)
+
+pub def emitLet(b: KBuilder, ty: ScalarTy, rv: RVal): Int = {
+    let id = cellGet(b.nextId);
+    cellSet(b.nextId, id + 1);
+    emitStmt(b, SLet(id, ty, rv));
+    id
+}
+
+pub def allocVarId(b: KBuilder): Int = {
+    let vid = cellGet(b.nextVar);
+    cellSet(b.nextVar, vid + 1);
+    vid
+}
+
+pub def addBufSlot(b: KBuilder, ty: ScalarTy): Int = {
+    let slot = vecLen(b.bufTys);
+    vecPush(b.bufTys, ty);
+    slot
+}
+
+pub def addScalarF32(b: KBuilder, v: Float32): Int = {
+    let slot = vecLen(b.scalars);
+    vecPush(b.scalars, v);
+    slot
+}
+
+pub def addSharedDecl(b: KBuilder, ty: ScalarTy, len: Int): Int = {
+    let slot = vecLen(b.sharedDecls);
+    vecPush(b.sharedDecls, SharedDecl { sharedId: slot, ty: ty, len: len });
+    slot
+}
+
+// ============================================================================
+// Topology Signature (Shape-Agnostic & Scalar-Value-Agnostic SHA-256)
+// ============================================================================
+
+def tyCode(ty: ScalarTy): String = match ty {
+    TyF32 -> "f",
+    TyI32 -> "i",
+    TyBool -> "b",
+}
+
+def unaryCode(op: UnaryOp): String = match op {
+    OpNeg -> "neg",
+    OpAbs -> "abs",
+    OpSqrt -> "sqrt",
+    OpRsqrt -> "rsqrt",
+    OpExp -> "exp",
+    OpLog -> "log",
+    OpSin -> "sin",
+    OpCos -> "cos",
+    OpTanh -> "tanh",
+    OpFloor -> "flr",
+    OpCeil -> "ceil",
+    OpI2F -> "i2f",
+    OpF2I -> "f2i",
+    OpNot -> "not",
+}
+
+def binCode(op: BinOp): String = match op {
+    OpAdd -> "+",
+    OpSub -> "-",
+    OpMul -> "*",
+    OpDiv -> "/",
+    OpMod -> "%",
+    OpLt -> "<",
+    OpLe -> "<=",
+    OpGt -> ">",
+    OpGe -> ">=",
+    OpEq -> "==",
+    OpNe -> "!=",
+    OpAnd -> "&&",
+    OpOr -> "||",
+    OpMin -> "min",
+    OpMax -> "max",
+    OpBitAnd -> "&",
+    OpBitOr -> "|",
+    OpBitXor -> "^",
+    OpShl -> "<<",
+    OpShr -> ">>",
+}
+
+def atomCode(op: AtomicOp): String = match op {
+    AtomAdd -> "aadd",
+    AtomMin -> "amin",
+    AtomMax -> "amax",
+}
+
+def sigRVal(sb: StringBuf, rv: RVal): Void = match rv {
+    RvScalarF32(s) -> { bufPushStr(sb, "sf"); bufPushStr(sb, intToStr(s)) },
+    RvScalarI32(s) -> { bufPushStr(sb, "si"); bufPushStr(sb, intToStr(s)) },
+    RvLitI32(v) -> { bufPushStr(sb, "li"); bufPushStr(sb, intToStr(v)) },
+    RvLitF32(s) -> { bufPushStr(sb, "lf"); bufPushStr(sb, intToStr(s)) },
+    RvLitBool(v) -> bufPushStr(sb, if (v) "lb1" else "lb0"),
+    RvThreadId -> bufPushStr(sb, "tid"),
+    RvBlockId -> bufPushStr(sb, "bid"),
+    RvLocalId -> bufPushStr(sb, "lid"),
+    RvGridDim -> bufPushStr(sb, "gdim"),
+    RvBlockDim -> bufPushStr(sb, "bdim"),
+    RvUnary(op, a) -> {
+        bufPushStr(sb, unaryCode(op));
+        bufPushStr(sb, "("); bufPushStr(sb, intToStr(a)); bufPushStr(sb, ")")
+    },
+    RvBinary(op, a, b) -> {
+        bufPushStr(sb, binCode(op));
+        bufPushStr(sb, "("); bufPushStr(sb, intToStr(a));
+        bufPushStr(sb, ","); bufPushStr(sb, intToStr(b)); bufPushStr(sb, ")")
+    },
+    RvSelect(c, t, e) -> {
+        bufPushStr(sb, "sel("); bufPushStr(sb, intToStr(c));
+        bufPushStr(sb, ","); bufPushStr(sb, intToStr(t));
+        bufPushStr(sb, ","); bufPushStr(sb, intToStr(e)); bufPushStr(sb, ")")
+    },
+    RvLoadLocal(v) -> { bufPushStr(sb, "ll"); bufPushStr(sb, intToStr(v)) },
+    RvLoadBuf(slot, ty, idx) -> {
+        bufPushStr(sb, "lb"); bufPushStr(sb, tyCode(ty));
+        bufPushStr(sb, "["); bufPushStr(sb, intToStr(slot));
+        bufPushStr(sb, ","); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "]")
+    },
+    RvLoadShared(slot, ty, idx) -> {
+        bufPushStr(sb, "ls"); bufPushStr(sb, tyCode(ty));
+        bufPushStr(sb, "["); bufPushStr(sb, intToStr(slot));
+        bufPushStr(sb, ","); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "]")
+    },
+}
+
+def sigStmts(sb: StringBuf, stmts: Vec Stmt): Void = {
+    let n = vecLen(stmts);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        match vecGet(stmts, cellGet(i)) {
+            Some(st) -> match st {
+                SLet(id, ty, rv) -> {
+                    bufPushStr(sb, "L"); bufPushStr(sb, intToStr(id));
+                    bufPushStr(sb, tyCode(ty)); bufPushStr(sb, "=");
+                    sigRVal(sb, rv); bufPushStr(sb, ";")
+                },
+                SAlloca(v, ty, initId) -> {
+                    bufPushStr(sb, "A"); bufPushStr(sb, intToStr(v));
+                    bufPushStr(sb, tyCode(ty)); bufPushStr(sb, "=");
+                    bufPushStr(sb, intToStr(initId)); bufPushStr(sb, ";")
+                },
+                SStoreLocal(v, valId) -> {
+                    bufPushStr(sb, "SL"); bufPushStr(sb, intToStr(v));
+                    bufPushStr(sb, "="); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";")
+                },
+                SStoreBuf(slot, ty, idx, valId) -> {
+                    bufPushStr(sb, "SB"); bufPushStr(sb, tyCode(ty));
+                    bufPushStr(sb, "["); bufPushStr(sb, intToStr(slot));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(idx));
+                    bufPushStr(sb, "]="); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";")
+                },
+                SStoreShared(slot, ty, idx, valId) -> {
+                    bufPushStr(sb, "SS"); bufPushStr(sb, tyCode(ty));
+                    bufPushStr(sb, "["); bufPushStr(sb, intToStr(slot));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(idx));
+                    bufPushStr(sb, "]="); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";")
+                },
+                SAtomic(op, slot, ty, idx, valId) -> {
+                    bufPushStr(sb, atomCode(op)); bufPushStr(sb, tyCode(ty));
+                    bufPushStr(sb, "["); bufPushStr(sb, intToStr(slot));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(idx));
+                    bufPushStr(sb, "]="); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";")
+                },
+                SIf(c, tb, eb) -> {
+                    bufPushStr(sb, "IF("); bufPushStr(sb, intToStr(c)); bufPushStr(sb, "){");
+                    sigStmts(sb, tb); bufPushStr(sb, "}{");
+                    sigStmts(sb, eb); bufPushStr(sb, "}")
+                },
+                SFor(iv, lo, hi, step, body) -> {
+                    bufPushStr(sb, "FOR("); bufPushStr(sb, intToStr(iv));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(lo));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(hi));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(step));
+                    bufPushStr(sb, "){"); sigStmts(sb, body); bufPushStr(sb, "}")
+                },
+                SWhile(cs, cv, body) -> {
+                    bufPushStr(sb, "WH{"); sigStmts(sb, cs);
+                    bufPushStr(sb, "}("); bufPushStr(sb, intToStr(cv));
+                    bufPushStr(sb, "){"); sigStmts(sb, body); bufPushStr(sb, "}")
+                },
+                SBarrier -> bufPushStr(sb, "BAR;"),
+            },
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    }
+}
+
+pub def builderFinish(b: KBuilder): KernelIR = {
+    let body = match vecGet(b.blockStack, 0) {
+        Some(blk) -> blk,
+        None -> vecNew(),
+    };
+    let sb = bufNew();
+    bufPushStr(sb, match b.launchMode {
+        LaunchElements -> "M:E|",
+        LaunchBlocks(bs) -> "M:B" + intToStr(bs) + "|",
+    });
+    bufPushStr(sb, "B:");
+    let nb = vecLen(b.bufTys);
+    let i = cellNew(0);
+    while (cellGet(i) < nb) {
+        match vecGet(b.bufTys, cellGet(i)) {
+            Some(t) -> bufPushStr(sb, tyCode(t)),
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    bufPushStr(sb, "|SH:");
+    let ns = vecLen(b.sharedDecls);
+    let j = cellNew(0);
+    while (cellGet(j) < ns) {
+        match vecGet(b.sharedDecls, cellGet(j)) {
+            Some(d) -> {
+                bufPushStr(sb, tyCode(d.ty));
+                bufPushStr(sb, intToStr(d.len));
+                bufPushStr(sb, ",")
+            },
+            None -> (),
+        };
+        cellSet(j, cellGet(j) + 1)
+    };
+    bufPushStr(sb, "|SC:");
+    bufPushStr(sb, intToStr(vecLen(b.scalars)));
+    bufPushStr(sb, "|");
+    sigStmts(sb, body);
+    let sig = sha256Hex(bufToString(sb));
+    KernelIR {
+        name: b.name,
+        launchMode: b.launchMode,
+        bufTys: b.bufTys,
+        sharedDecls: b.sharedDecls,
+        numScalars: vecLen(b.scalars),
+        hasBarrier: cellGet(b.hasBarrier),
+        body: body,
+        signature: sig,
+    }
+}

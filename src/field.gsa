@@ -1,0 +1,160 @@
+// Decoupled SNode Data Layout & Fields (`taichi.field`).
+//
+// Core Taichi principle: algorithm code uses logical indices `(i)` or `(i, j)` and logical channel
+// indices `ch`, while `LayoutKind` (`SoA` vs `AoS`) controls the physical memory stride lowered
+// into Kernel IR. Switching `SoA` <-> `AoS` requires ZERO changes to kernel code.
+
+use std.generic
+use taichi.device.{Device, RawBuf, rawBufNew, rawBufZero, rawBufGetF32, rawBufSetF32, rawBufGetI32, rawBufSetI32}
+use taichi.ir.{KBuilder, TyF32, TyI32, addBufSlot}
+use taichi.edsl.{ExprF, ExprI, i32, bufReadF, bufWriteF, bufAtomicAddF, bufReadI, bufWriteI, bufAtomicAddI}
+
+pub data LayoutKind : Eq {
+    SoA,    // Structure of Arrays: channel `ch` is contiguous [ch * count + elemIdx]
+    AoS,    // Array of Structures: element `elemIdx` channels are interleaved [elemIdx * numCh + ch]
+}
+
+// ============================================================================
+// Scalar 1D / 2D Dense Fields
+// ============================================================================
+
+pub data FieldF {
+    buf: RawBuf,
+    dim0: Int,
+    dim1: Int,
+}
+
+pub def field1DF(dev: Device, n: Int): FieldF =
+    FieldF { buf: rawBufNew(dev, n), dim0: n, dim1: 1 }
+
+pub def field2DF(dev: Device, nx: Int, ny: Int): FieldF =
+    FieldF { buf: rawBufNew(dev, nx * ny), dim0: nx, dim1: ny }
+
+pub def fieldZeroF(f: FieldF): Void = rawBufZero(f.buf)
+pub def fieldGet1F(f: FieldF, i: Int): Float = rawBufGetF32(f.buf, i)
+pub def fieldSet1F(f: FieldF, i: Int, v: Float): Void = rawBufSetF32(f.buf, i, v)
+pub def fieldGet2F(f: FieldF, x: Int, y: Int): Float = rawBufGetF32(f.buf, x * f.dim1 + y)
+pub def fieldSet2F(f: FieldF, x: Int, y: Int, v: Float): Void = rawBufSetF32(f.buf, x * f.dim1 + y, v)
+
+pub data FieldI {
+    buf: RawBuf,
+    dim0: Int,
+    dim1: Int,
+}
+
+pub def field1DI(dev: Device, n: Int): FieldI =
+    FieldI { buf: rawBufNew(dev, n), dim0: n, dim1: 1 }
+
+pub def fieldZeroI(f: FieldI): Void = rawBufZero(f.buf)
+pub def fieldGet1I(f: FieldI, i: Int): Int = rawBufGetI32(f.buf, i)
+pub def fieldSet1I(f: FieldI, i: Int, v: Int): Void = rawBufSetI32(f.buf, i, v)
+
+// ============================================================================
+// Multi-Channel StructField (AoS <-> SoA SNode Layout Decoupling)
+// ============================================================================
+
+pub data StructFieldF {
+    buf: RawBuf,
+    layout: LayoutKind,
+    dim0: Int,
+    dim1: Int,
+    numCh: Int,
+}
+
+pub def structField1DF(dev: Device, layout: LayoutKind, n: Int, numCh: Int): StructFieldF =
+    StructFieldF { buf: rawBufNew(dev, n * numCh), layout: layout, dim0: n, dim1: 1, numCh: numCh }
+
+pub def structField2DF(dev: Device, layout: LayoutKind, nx: Int, ny: Int, numCh: Int): StructFieldF =
+    StructFieldF { buf: rawBufNew(dev, nx * ny * numCh), layout: layout, dim0: nx, dim1: ny, numCh: numCh }
+
+def hostLinearIdx(sf: StructFieldF, elemIdx: Int, ch: Int): Int = match sf.layout {
+    SoA -> ch * (sf.dim0 * sf.dim1) + elemIdx,
+    AoS -> elemIdx * sf.numCh + ch,
+}
+
+pub def sfZero(sf: StructFieldF): Void = rawBufZero(sf.buf)
+pub def sfGet1(sf: StructFieldF, elemIdx: Int, ch: Int): Float =
+    rawBufGetF32(sf.buf, hostLinearIdx(sf, elemIdx, ch))
+pub def sfSet1(sf: StructFieldF, elemIdx: Int, ch: Int, v: Float): Void =
+    rawBufSetF32(sf.buf, hostLinearIdx(sf, elemIdx, ch), v)
+pub def sfGet2(sf: StructFieldF, x: Int, y: Int, ch: Int): Float =
+    rawBufGetF32(sf.buf, hostLinearIdx(sf, x * sf.dim1 + y, ch))
+pub def sfSet2(sf: StructFieldF, x: Int, y: Int, ch: Int, v: Float): Void =
+    rawBufSetF32(sf.buf, hostLinearIdx(sf, x * sf.dim1 + y, ch), v)
+
+// ============================================================================
+// Kernel-Side Handles (Lower Logical Coords -> Physical Buffer Offsets)
+// ============================================================================
+
+pub data HandleF {
+    b: KBuilder,
+    slot: Int,
+    dim1: Int,
+}
+
+pub data HandleI {
+    b: KBuilder,
+    slot: Int,
+    dim1: Int,
+}
+
+pub data StructHandleF {
+    b: KBuilder,
+    slot: Int,
+    layout: LayoutKind,
+    count: Int,
+    dim1: Int,
+    numCh: Int,
+}
+
+pub def bindFieldF(b: KBuilder, f: FieldF): HandleF =
+    HandleF { b: b, slot: addBufSlot(b, TyF32), dim1: f.dim1 }
+
+pub def bindFieldI(b: KBuilder, f: FieldI): HandleI =
+    HandleI { b: b, slot: addBufSlot(b, TyI32), dim1: f.dim1 }
+
+pub def bindStructF(b: KBuilder, sf: StructFieldF): StructHandleF =
+    StructHandleF {
+        b: b,
+        slot: addBufSlot(b, TyF32),
+        layout: sf.layout,
+        count: sf.dim0 * sf.dim1,
+        dim1: sf.dim1,
+        numCh: sf.numCh,
+    }
+
+// 1D / 2D scalar field access
+pub def read1F(h: HandleF, i: ExprI): ExprF = bufReadF(h.b, h.slot, i)
+pub def write1F(h: HandleF, i: ExprI, v: ExprF): Void = bufWriteF(h.b, h.slot, i, v)
+pub def atomicAdd1F(h: HandleF, i: ExprI, v: ExprF): Void = bufAtomicAddF(h.b, h.slot, i, v)
+
+pub def read2F(h: HandleF, x: ExprI, y: ExprI): ExprF =
+    bufReadF(h.b, h.slot, x * i32(h.b, h.dim1) + y)
+pub def write2F(h: HandleF, x: ExprI, y: ExprI, v: ExprF): Void =
+    bufWriteF(h.b, h.slot, x * i32(h.b, h.dim1) + y, v)
+pub def atomicAdd2F(h: HandleF, x: ExprI, y: ExprI, v: ExprF): Void =
+    bufAtomicAddF(h.b, h.slot, x * i32(h.b, h.dim1) + y, v)
+
+pub def read1I(h: HandleI, i: ExprI): ExprI = bufReadI(h.b, h.slot, i)
+pub def write1I(h: HandleI, i: ExprI, v: ExprI): Void = bufWriteI(h.b, h.slot, i, v)
+pub def atomicAdd1I(h: HandleI, i: ExprI, v: ExprI): Void = bufAtomicAddI(h.b, h.slot, i, v)
+
+// StructField access (automatically lowers AoS vs SoA!)
+def sfIdx(h: StructHandleF, elemIdx: ExprI, ch: Int): ExprI = match h.layout {
+    SoA -> i32(h.b, ch * h.count) + elemIdx,
+    AoS -> elemIdx * i32(h.b, h.numCh) + i32(h.b, ch),
+}
+
+pub def sRead1(h: StructHandleF, elemIdx: ExprI, ch: Int): ExprF =
+    bufReadF(h.b, h.slot, sfIdx(h, elemIdx, ch))
+pub def sWrite1(h: StructHandleF, elemIdx: ExprI, ch: Int, v: ExprF): Void =
+    bufWriteF(h.b, h.slot, sfIdx(h, elemIdx, ch), v)
+pub def sAtomicAdd1(h: StructHandleF, elemIdx: ExprI, ch: Int, v: ExprF): Void =
+    bufAtomicAddF(h.b, h.slot, sfIdx(h, elemIdx, ch), v)
+
+pub def sRead2(h: StructHandleF, x: ExprI, y: ExprI, ch: Int): ExprF =
+    sRead1(h, x * i32(h.b, h.dim1) + y, ch)
+pub def sWrite2(h: StructHandleF, x: ExprI, y: ExprI, ch: Int, v: ExprF): Void =
+    sWrite1(h, x * i32(h.b, h.dim1) + y, ch, v)
+pub def sAtomicAdd2(h: StructHandleF, x: ExprI, y: ExprI, ch: Int, v: ExprF): Void =
+    sAtomicAdd1(h, x * i32(h.b, h.dim1) + y, ch, v)

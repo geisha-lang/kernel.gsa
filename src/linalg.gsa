@@ -1,0 +1,114 @@
+// Zero-overhead Vec2 & Mat2 eDSL value types (`taichi.linalg`).
+// Expands purely to scalar SSA `ExprF` nodes with Open Concept operator overloading.
+
+use taichi.ir.KBuilder
+use taichi.edsl.{ExprF, f32, kSqrt}
+
+pub data Vec2 {
+    x: ExprF,
+    y: ExprF,
+}
+
+pub def vec2(x: ExprF, y: ExprF): Vec2 = Vec2 { x: x, y: y }
+pub def vec2Zero(b: KBuilder): Vec2 = Vec2 { x: f32(b, 0.0), y: f32(b, 0.0) }
+pub def vec2Splat(v: ExprF): Vec2 = Vec2 { x: v, y: v }
+
+pub instance Add Vec2 Vec2 Vec2 {
+    def (+)(a: Vec2, c: Vec2): Vec2 = Vec2 { x: a.x + c.x, y: a.y + c.y }
+}
+pub instance Sub Vec2 Vec2 Vec2 {
+    def (-)(a: Vec2, c: Vec2): Vec2 = Vec2 { x: a.x - c.x, y: a.y - c.y }
+}
+pub instance Mul Vec2 Vec2 Vec2 {
+    def (*)(a: Vec2, c: Vec2): Vec2 = Vec2 { x: a.x * c.x, y: a.y * c.y }
+}
+pub instance Mul ExprF Vec2 Vec2 {
+    def (*)(s: ExprF, v: Vec2): Vec2 = Vec2 { x: s * v.x, y: s * v.y }
+}
+pub instance Mul Vec2 ExprF Vec2 {
+    def (*)(v: Vec2, s: ExprF): Vec2 = Vec2 { x: v.x * s, y: v.y * s }
+}
+pub instance Neg Vec2 {
+    def neg(v: Vec2): Vec2 = Vec2 { x: -v.x, y: -v.y }
+}
+
+pub def dot2(a: Vec2, c: Vec2): ExprF = a.x * c.x + a.y * c.y
+pub def norm2(v: Vec2): ExprF = kSqrt(dot2(v, v))
+
+pub data Mat2 {
+    m00: ExprF, m01: ExprF,
+    m10: ExprF, m11: ExprF,
+}
+
+pub def mat2(m00: ExprF, m01: ExprF, m10: ExprF, m11: ExprF): Mat2 =
+    Mat2 { m00: m00, m01: m01, m10: m10, m11: m11 }
+
+pub def mat2Identity(b: KBuilder): Mat2 =
+    Mat2 { m00: f32(b, 1.0), m01: f32(b, 0.0), m10: f32(b, 0.0), m11: f32(b, 1.0) }
+
+pub def mat2Zero(b: KBuilder): Mat2 =
+    Mat2 { m00: f32(b, 0.0), m01: f32(b, 0.0), m10: f32(b, 0.0), m11: f32(b, 0.0) }
+
+pub instance Add Mat2 Mat2 Mat2 {
+    def (+)(a: Mat2, c: Mat2): Mat2 = Mat2 {
+        m00: a.m00 + c.m00, m01: a.m01 + c.m01,
+        m10: a.m10 + c.m10, m11: a.m11 + c.m11,
+    }
+}
+
+pub instance Sub Mat2 Mat2 Mat2 {
+    def (-)(a: Mat2, c: Mat2): Mat2 = Mat2 {
+        m00: a.m00 - c.m00, m01: a.m01 - c.m01,
+        m10: a.m10 - c.m10, m11: a.m11 - c.m11,
+    }
+}
+
+pub instance Mul ExprF Mat2 Mat2 {
+    def (*)(s: ExprF, a: Mat2): Mat2 = Mat2 {
+        m00: s * a.m00, m01: s * a.m01,
+        m10: s * a.m10, m11: s * a.m11,
+    }
+}
+
+pub instance Mul Mat2 ExprF Mat2 {
+    def (*)(a: Mat2, s: ExprF): Mat2 = Mat2 {
+        m00: a.m00 * s, m01: a.m01 * s,
+        m10: a.m10 * s, m11: a.m11 * s,
+    }
+}
+
+pub instance Mul Mat2 Vec2 Vec2 {
+    def (*)(a: Mat2, v: Vec2): Vec2 = Vec2 {
+        x: a.m00 * v.x + a.m01 * v.y,
+        y: a.m10 * v.x + a.m11 * v.y,
+    }
+}
+
+pub instance Mul Mat2 Mat2 Mat2 {
+    def (*)(a: Mat2, c: Mat2): Mat2 = Mat2 {
+        m00: a.m00 * c.m00 + a.m01 * c.m10,
+        m01: a.m00 * c.m01 + a.m01 * c.m11,
+        m10: a.m10 * c.m00 + a.m11 * c.m10,
+        m11: a.m10 * c.m01 + a.m11 * c.m11,
+    }
+}
+
+pub def outer2(a: Vec2, c: Vec2): Mat2 =
+    Mat2 { m00: a.x * c.x, m01: a.x * c.y, m10: a.y * c.x, m11: a.y * c.y }
+
+pub def mat2Transpose(a: Mat2): Mat2 =
+    Mat2 { m00: a.m00, m01: a.m10, m10: a.m01, m11: a.m11 }
+
+pub def mat2Det(a: Mat2): ExprF =
+    a.m00 * a.m11 - a.m01 * a.m10
+
+// Inverse-transpose F^{-T}, used directly by Neo-Hookean elasticity P = mu*(F - F^{-T}) + lam*log(J)*F^{-T}.
+pub def mat2InvT(a: Mat2): Mat2 = {
+    let invDet = f32(a.m00.b, 1.0) / mat2Det(a);
+    Mat2 {
+        m00:  a.m11 * invDet,
+        m01: -a.m10 * invDet,
+        m10: -a.m01 * invDet,
+        m11:  a.m00 * invDet,
+    }
+}

@@ -1,0 +1,531 @@
+// Phase 1 MVP Verification Suite for `taichi.gsa`.
+// Tests both Native CPU (C11 dynamic lib) and Apple Metal (zero-C runtime MSL):
+// 1. Shape-agnostic & scalar-lifted zero-recompile caching
+// 2. Concurrent float32 atomicAdd scatter-reduce
+// 3. SNode SoA <-> AoS layout decoupling with identical kernel code
+// 4. Shared memory + barrier() tiled tree reduction (ML custom kernel pattern)
+// 5. Full 2D Neo-Hookean MPM88 elastic body simulation (CPU vs Metal parity)
+
+use std.str.{intToStr, floatToStr}
+use std.math.abs
+use taichi.device.{Device, Cpu, Metal}
+use taichi.metal.metalAvailable
+use taichi.edsl.{
+    ExprF, ExprI, f32, i32, paramI32, threadId, blockId, localId,
+    ltF, gtF, ltI, geI, eqI, modI, andB, orB, kLog, kFloor, kClampF, kMaxF, i2f, f2i,
+    varNewF, varGetF, varSetF, varAddF, varNewI, varGetI, varSetI,
+    sharedNewF, sharedReadF, sharedWriteF, barrier,
+    ifThen, ifThenElse, forRange, whileLoop
+}
+use taichi.linalg.{Vec2, Mat2, vec2, mat2, mat2Identity, mat2Det, mat2InvT, mat2Transpose, outer2}
+use taichi.field.{
+    LayoutKind, SoA, AoS,
+    FieldF, field1DF, fieldZeroF, fieldGet1F, fieldSet1F, bindFieldF, read1F, write1F, atomicAdd1F,
+    StructFieldF, structField1DF, structField2DF, sfZero, sfGet1, sfSet1, bindStructF,
+    sRead1, sWrite1, sRead2, sWrite2, sAtomicAdd2
+}
+use taichi.taichi.{launchElements, launchTiled, sync, bufs1, bufs2, bufs3, totalCompileCount, totalCacheHits}
+
+def gFailed: Cell Int = cellNew(0)
+
+def check(name: String, cond: Bool): Void =
+    if (cond) printLn("  [PASS] " + name)
+    else {
+        printLn("  [FAIL] " + name);
+        cellSet(gFailed, cellGet(gFailed) + 1)
+    }
+
+def approxEq(a: Float, b: Float, eps: Float): Bool = abs(a - b) <= eps
+
+// ============================================================================
+// Test 1: Shape-Agnostic & Scalar-Lifted Zero-Recompile Caching
+// ============================================================================
+
+def runSaxpyClamp(dev: Device, x: FieldF, y: FieldF, out: FieldF, n: Int, alpha: Float, beta: Float): Void =
+    launchElements(dev, "saxpy_clamp", n, bufs3(x.buf, y.buf, out.buf), (b) -> {
+        let hx = bindFieldF(b, x);
+        let hy = bindFieldF(b, y);
+        let ho = bindFieldF(b, out);
+        let i = threadId(b);
+        let v = f32(b, alpha) * read1F(hx, i) + f32(b, beta) * read1F(hy, i);
+        let c = kClampF(v, f32(b, -10.0), f32(b, 10.0));
+        write1F(ho, i, c)
+    })
+
+def testZeroRecompile(dev: Device, tag: String): Void = {
+    let n1 = 128;
+    let x1 = field1DF(dev, n1);
+    let y1 = field1DF(dev, n1);
+    let o1 = field1DF(dev, n1);
+    let i = cellNew(0);
+    while (cellGet(i) < n1) {
+        let idx = cellGet(i);
+        fieldSet1F(x1, idx, intToFloat(idx) * 0.1);
+        fieldSet1F(y1, idx, 1.0);
+        cellSet(i, idx + 1)
+    };
+    runSaxpyClamp(dev, x1, y1, o1, n1, 2.0, 0.5);
+    sync(dev);
+    let cAfterFirst = totalCompileCount();
+    let hBeforeSecond = totalCacheHits();
+
+    // Change BOTH shape (128 -> 256) and scalar hyperparameters (alpha/beta) -> 0 recompilations!
+    let n2 = 256;
+    let x2 = field1DF(dev, n2);
+    let y2 = field1DF(dev, n2);
+    let o2 = field1DF(dev, n2);
+    let j = cellNew(0);
+    while (cellGet(j) < n2) {
+        let idx = cellGet(j);
+        fieldSet1F(x2, idx, intToFloat(idx) * 0.05);
+        fieldSet1F(y2, idx, -2.0);
+        cellSet(j, idx + 1)
+    };
+    runSaxpyClamp(dev, x2, y2, o2, n2, 3.0, 1.5);
+    sync(dev);
+
+    let ok1 = approxEq(fieldGet1F(o1, 10), 2.5, 1.0e-4) && approxEq(fieldGet1F(o1, 100), 10.0, 1.0e-4);
+    let ok2 = approxEq(fieldGet1F(o2, 20), 0.0, 1.0e-4) && approxEq(fieldGet1F(o2, 200), 10.0, 1.0e-4);
+    let zeroRecompile = (totalCompileCount() == cAfterFirst) && (totalCacheHits() > hBeforeSecond);
+    check(tag + " saxpy_clamp values", ok1 && ok2);
+    check(tag + " zero-recompile on shape+scalar change", zeroRecompile)
+}
+
+// ============================================================================
+// Test 2: Concurrent Float32 AtomicAdd Scatter-Reduce
+// ============================================================================
+
+def testAtomicScatter(dev: Device, tag: String): Void = {
+    let n = 1024;
+    let nBuckets = 16;
+    let buckets = field1DF(dev, nBuckets);
+    fieldZeroF(buckets);
+
+    launchElements(dev, "atomic_scatter", n, bufs1(buckets.buf), (b) -> {
+        let hb = bindFieldF(b, buckets);
+        let tid = threadId(b);
+        let bucket = modI(tid, i32(b, nBuckets));
+        let val = i2f(bucket + i32(b, 1)) * f32(b, 0.25);
+        atomicAdd1F(hb, bucket, val)
+    });
+    sync(dev);
+
+    let ok = cellNew(true);
+    let k = cellNew(0);
+    while (cellGet(k) < nBuckets) {
+        let bk = cellGet(k);
+        let expected = 64.0 * intToFloat(bk + 1) * 0.25;
+        if (!approxEq(fieldGet1F(buckets, bk), expected, 1.0e-3)) cellSet(ok, false) else ();
+        cellSet(k, bk + 1)
+    };
+    check(tag + " float32 atomicAdd scatter-reduce (1024 -> 16 buckets)", cellGet(ok))
+}
+
+// ============================================================================
+// Test 3: SNode Layout Decoupling (SoA <-> AoS, Identical Kernel Code)
+// ============================================================================
+
+def stepParticles(dev: Device, pf: StructFieldF, n: Int, dt: Float): Void =
+    launchElements(dev, "particle_step", n, bufs1(pf.buf), (b) -> {
+        let hp = bindStructF(b, pf);
+        let i = threadId(b);
+        let px = sRead1(hp, i, 0);
+        let py = sRead1(hp, i, 1);
+        let vx = sRead1(hp, i, 2);
+        let vy = sRead1(hp, i, 3);
+        let dtE = f32(b, dt);
+        let nvy = varNewF(vy - f32(b, 9.8) * dtE);
+        let npx = px + vx * dtE;
+        let npy = varNewF(py + varGetF(nvy) * dtE);
+        ifThen(ltF(varGetF(npy), f32(b, 0.0)), () -> {
+            varSetF(npy, f32(b, 0.0));
+            varSetF(nvy, -varGetF(nvy) * f32(b, 0.5))
+        });
+        sWrite1(hp, i, 0, npx);
+        sWrite1(hp, i, 1, varGetF(npy));
+        sWrite1(hp, i, 2, vx);
+        sWrite1(hp, i, 3, varGetF(nvy))
+    })
+
+def runParticleLayoutTest(dev: Device, layout: LayoutKind): Float = {
+    let n = 64;
+    let pf = structField1DF(dev, layout, n, 4);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        sfSet1(pf, idx, 0, intToFloat(idx) * 0.01);
+        sfSet1(pf, idx, 1, 0.5 + intToFloat(idx) * 0.005);
+        sfSet1(pf, idx, 2, 0.2);
+        sfSet1(pf, idx, 3, 0.0);
+        cellSet(i, idx + 1)
+    };
+    let s = cellNew(0);
+    while (cellGet(s) < 20) {
+        stepParticles(dev, pf, n, 0.02);
+        cellSet(s, cellGet(s) + 1)
+    };
+    sync(dev);
+    let sumY = cellNew(0.0);
+    let j = cellNew(0);
+    while (cellGet(j) < n) {
+        cellSet(sumY, cellGet(sumY) + sfGet1(pf, cellGet(j), 1));
+        cellSet(j, cellGet(j) + 1)
+    };
+    cellGet(sumY)
+}
+
+def testLayoutDecoupling(dev: Device, tag: String): Float = {
+    let sumSoa = runParticleLayoutTest(dev, SoA);
+    let sumAos = runParticleLayoutTest(dev, AoS);
+    check(tag + " SNode SoA == AoS (same kernel)", approxEq(sumSoa, sumAos, 1.0e-4));
+    sumSoa
+}
+
+// ============================================================================
+// Test 4: Shared Memory + Barrier Tiled Tree Reduction (ML Custom Kernel)
+// ============================================================================
+
+def testTiledReduction(dev: Device, tag: String): Void = {
+    let nBlocks = 8;
+    let blockSize = 64;
+    let n = nBlocks * blockSize;
+    let inp = field1DF(dev, n);
+    let outSum = field1DF(dev, nBlocks);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        fieldSet1F(inp, idx, intToFloat((idx % 17) + 1) * 0.5);
+        cellSet(i, idx + 1)
+    };
+
+    launchTiled(dev, "tiled_block_sum", nBlocks, blockSize, bufs2(inp.buf, outSum.buf), (b) -> {
+        let hi = bindFieldF(b, inp);
+        let ho = bindFieldF(b, outSum);
+        let sh = sharedNewF(b, blockSize);
+        let tid = threadId(b);
+        let lid = localId(b);
+        let bid = blockId(b);
+        sharedWriteF(sh, lid, read1F(hi, tid));
+        barrier(b);
+
+        // Tree reduction loop with barrier() inside whileLoop!
+        let stride = varNewI(i32(b, blockSize / 2));
+        whileLoop(b, () -> ltI(i32(b, 0), varGetI(stride)), () -> {
+            let s = varGetI(stride);
+            ifThen(ltI(lid, s), () -> {
+                let acc = sharedReadF(sh, lid) + sharedReadF(sh, lid + s);
+                sharedWriteF(sh, lid, acc)
+            });
+            barrier(b);
+            varSetI(stride, s / i32(b, 2))
+        });
+
+        ifThen(eqI(lid, i32(b, 0)), () -> {
+            write1F(ho, bid, sharedReadF(sh, i32(b, 0)))
+        })
+    });
+    sync(dev);
+
+    let ok = cellNew(true);
+    let bk = cellNew(0);
+    while (cellGet(bk) < nBlocks) {
+        let bIdx = cellGet(bk);
+        let expected = cellNew(0.0);
+        let t = cellNew(0);
+        while (cellGet(t) < blockSize) {
+            let gIdx = bIdx * blockSize + cellGet(t);
+            cellSet(expected, cellGet(expected) + intToFloat((gIdx % 17) + 1) * 0.5);
+            cellSet(t, cellGet(t) + 1)
+        };
+        if (!approxEq(fieldGet1F(outSum, bIdx), cellGet(expected), 1.0e-3)) cellSet(ok, false) else ();
+        cellSet(bk, bIdx + 1)
+    };
+    check(tag + " sharedMem + barrier() tiled tree reduction (8x64)", cellGet(ok))
+}
+
+// ============================================================================
+// Test 5: Full 2D Neo-Hookean MPM88 Elastic Body Simulation
+// ============================================================================
+// Particle StructField channels (12):
+//   0:px, 1:py, 2:vx, 3:vy, 4:c00, 5:c01, 6:c10, 7:c11, 8:f00, 9:f01, 10:f10, 11:f11
+// Grid StructField channels (3):
+//   0:mv_x, 1:mv_y, 2:mass
+
+def runMpm88(dev: Device, layout: LayoutKind, nSteps: Int): (Float, Float, Bool) = {
+    let nGrid = 32;
+    let dx = 1.0 / intToFloat(nGrid);
+    let invDx = intToFloat(nGrid);
+    let dt = 2.0e-4;
+    let pVol = (dx * 0.5) * (dx * 0.5);
+    let pRho = 1.0;
+    let pMass = pVol * pRho;
+    let eYoung = 400.0;
+    let nu = 0.2;
+    let mu0 = eYoung / (2.0 * (1.0 + nu));
+    let lam0 = eYoung * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+
+    let side = 16;
+    let nParticles = side * side;
+    let particles = structField1DF(dev, layout, nParticles, 12);
+    let grid = structField2DF(dev, layout, nGrid, nGrid, 3);
+
+    // Initialize elastic square in [0.35, 0.65] x [0.45, 0.75] with identity F
+    let pyi = cellNew(0);
+    while (cellGet(pyi) < side) {
+        let pxi = cellNew(0);
+        while (cellGet(pxi) < side) {
+            let pid = cellGet(pyi) * side + cellGet(pxi);
+            sfSet1(particles, pid, 0, 0.35 + intToFloat(cellGet(pxi)) * (0.30 / intToFloat(side)));
+            sfSet1(particles, pid, 1, 0.45 + intToFloat(cellGet(pyi)) * (0.30 / intToFloat(side)));
+            sfSet1(particles, pid, 2, 0.0);
+            sfSet1(particles, pid, 3, -0.5);
+            sfSet1(particles, pid, 8, 1.0);
+            sfSet1(particles, pid, 9, 0.0);
+            sfSet1(particles, pid, 10, 0.0);
+            sfSet1(particles, pid, 11, 1.0);
+            cellSet(pxi, cellGet(pxi) + 1)
+        };
+        cellSet(pyi, cellGet(pyi) + 1)
+    };
+
+    let step = cellNew(0);
+    while (cellGet(step) < nSteps) {
+        // 1. Clear Grid
+        launchElements(dev, "mpm_clear_grid", nGrid * nGrid, bufs1(grid.buf), (b) -> {
+            let hg = bindStructF(b, grid);
+            let tid = threadId(b);
+            let gx = tid / i32(b, nGrid);
+            let gy = modI(tid, i32(b, nGrid));
+            sWrite2(hg, gx, gy, 0, f32(b, 0.0));
+            sWrite2(hg, gx, gy, 1, f32(b, 0.0));
+            sWrite2(hg, gx, gy, 2, f32(b, 0.0))
+        });
+
+        // 2. P2G (Particle to Grid with Neo-Hookean stress + APIC)
+        launchElements(dev, "mpm_p2g", nParticles, bufs2(particles.buf, grid.buf), (b) -> {
+            let hp = bindStructF(b, particles);
+            let hg = bindStructF(b, grid);
+            let p = threadId(b);
+            let xp = vec2(sRead1(hp, p, 0), sRead1(hp, p, 1));
+            let vp = vec2(sRead1(hp, p, 2), sRead1(hp, p, 3));
+            let cp = mat2(sRead1(hp, p, 4), sRead1(hp, p, 5), sRead1(hp, p, 6), sRead1(hp, p, 7));
+            let fp = mat2(sRead1(hp, p, 8), sRead1(hp, p, 9), sRead1(hp, p, 10), sRead1(hp, p, 11));
+
+            let invDxE = f32(b, invDx);
+            let dxE = f32(b, dx);
+            let dtE = f32(b, dt);
+            let pMassE = f32(b, pMass);
+            let pVolE = f32(b, pVol);
+            let muE = f32(b, mu0);
+            let lamE = f32(b, lam0);
+
+            let gxF = xp.x * invDxE;
+            let gyF = xp.y * invDxE;
+            let bx = f2i(kFloor(gxF - f32(b, 0.5)));
+            let by = f2i(kFloor(gyF - f32(b, 0.5)));
+            let fx = gxF - i2f(bx);
+            let fy = gyF - i2f(by);
+
+            // Quadratic B-spline weights
+            let c15x = f32(b, 1.5) - fx;
+            let c05x = fx - f32(b, 1.0);
+            let c25x = fx - f32(b, 0.5);
+            let wx0 = f32(b, 0.5) * c15x * c15x;
+            let wx1 = f32(b, 0.75) - c05x * c05x;
+            let wx2 = f32(b, 0.5) * c25x * c25x;
+
+            let c15y = f32(b, 1.5) - fy;
+            let c05y = fy - f32(b, 1.0);
+            let c25y = fy - f32(b, 0.5);
+            let wy0 = f32(b, 0.5) * c15y * c15y;
+            let wy1 = f32(b, 0.75) - c05y * c05y;
+            let wy2 = f32(b, 0.5) * c25y * c25y;
+
+            // Neo-Hookean 1st Piola-Kirchhoff stress: P = mu*(F - F^{-T}) + lam*log(J)*F^{-T}
+            let jDet = kMaxF(mat2Det(fp), f32(b, 0.2));
+            let fInvT = mat2InvT(fp);
+            let pStress = muE * (fp - fInvT) + (lamE * kLog(jDet)) * fInvT;
+            let cauchy = pStress * mat2Transpose(fp);
+            let stressTerm = (-dtE * pVolE * f32(b, 4.0) * invDxE * invDxE) * cauchy;
+            let affine = stressTerm + pMassE * cp;
+
+            // Scatter to 3x3 stencil
+            forRange(b, i32(b, 0), i32(b, 3), (ii) -> {
+                let wx = taichi.edsl.selectF(eqI(ii, i32(b, 0)), wx0, taichi.edsl.selectF(eqI(ii, i32(b, 1)), wx1, wx2));
+                forRange(b, i32(b, 0), i32(b, 3), (jj) -> {
+                    let wy = taichi.edsl.selectF(eqI(jj, i32(b, 0)), wy0, taichi.edsl.selectF(eqI(jj, i32(b, 1)), wy1, wy2));
+                    let w = wx * wy;
+                    let dpos = vec2((i2f(ii) - fx) * dxE, (i2f(jj) - fy) * dxE);
+                    let mv = (pMassE * vp + affine * dpos) * w;
+                    let cx = bx + ii;
+                    let cy = by + jj;
+                    sAtomicAdd2(hg, cx, cy, 0, mv.x);
+                    sAtomicAdd2(hg, cx, cy, 1, mv.y);
+                    sAtomicAdd2(hg, cx, cy, 2, w * pMassE)
+                })
+            })
+        });
+
+        // 3. Grid Velocity Update + Gravity + Boundary Conditions
+        launchElements(dev, "mpm_grid_op", nGrid * nGrid, bufs1(grid.buf), (b) -> {
+            let hg = bindStructF(b, grid);
+            let tid = threadId(b);
+            let gx = tid / i32(b, nGrid);
+            let gy = modI(tid, i32(b, nGrid));
+            let m = sRead2(hg, gx, gy, 2);
+            ifThen(gtF(m, f32(b, 0.0)), () -> {
+                let vx = varNewF(sRead2(hg, gx, gy, 0) / m);
+                let vy = varNewF(sRead2(hg, gx, gy, 1) / m - f32(b, dt * 9.8));
+                let bound = i32(b, 3);
+                let hiB = i32(b, nGrid - 3);
+                ifThen(andB(ltI(gx, bound), ltF(varGetF(vx), f32(b, 0.0))), () -> varSetF(vx, f32(b, 0.0)));
+                ifThen(andB(geI(gx, hiB), gtF(varGetF(vx), f32(b, 0.0))), () -> varSetF(vx, f32(b, 0.0)));
+                ifThen(andB(ltI(gy, bound), ltF(varGetF(vy), f32(b, 0.0))), () -> varSetF(vy, f32(b, 0.0)));
+                ifThen(andB(geI(gy, hiB), gtF(varGetF(vy), f32(b, 0.0))), () -> varSetF(vy, f32(b, 0.0)));
+                sWrite2(hg, gx, gy, 0, varGetF(vx));
+                sWrite2(hg, gx, gy, 1, varGetF(vy))
+            })
+        });
+
+        // 4. G2P (Grid to Particle: gather velocity, APIC C, update F and position)
+        launchElements(dev, "mpm_g2p", nParticles, bufs2(particles.buf, grid.buf), (b) -> {
+            let hp = bindStructF(b, particles);
+            let hg = bindStructF(b, grid);
+            let p = threadId(b);
+            let xp = vec2(sRead1(hp, p, 0), sRead1(hp, p, 1));
+            let fp = mat2(sRead1(hp, p, 8), sRead1(hp, p, 9), sRead1(hp, p, 10), sRead1(hp, p, 11));
+
+            let invDxE = f32(b, invDx);
+            let dtE = f32(b, dt);
+            let gxF = xp.x * invDxE;
+            let gyF = xp.y * invDxE;
+            let bx = f2i(kFloor(gxF - f32(b, 0.5)));
+            let by = f2i(kFloor(gyF - f32(b, 0.5)));
+            let fx = gxF - i2f(bx);
+            let fy = gyF - i2f(by);
+
+            let c15x = f32(b, 1.5) - fx;
+            let c05x = fx - f32(b, 1.0);
+            let c25x = fx - f32(b, 0.5);
+            let wx0 = f32(b, 0.5) * c15x * c15x;
+            let wx1 = f32(b, 0.75) - c05x * c05x;
+            let wx2 = f32(b, 0.5) * c25x * c25x;
+
+            let c15y = f32(b, 1.5) - fy;
+            let c05y = fy - f32(b, 1.0);
+            let c25y = fy - f32(b, 0.5);
+            let wy0 = f32(b, 0.5) * c15y * c15y;
+            let wy1 = f32(b, 0.75) - c05y * c05y;
+            let wy2 = f32(b, 0.5) * c25y * c25y;
+
+            let nvx = varNewF(f32(b, 0.0));
+            let nvy = varNewF(f32(b, 0.0));
+            let c00 = varNewF(f32(b, 0.0));
+            let c01 = varNewF(f32(b, 0.0));
+            let c10 = varNewF(f32(b, 0.0));
+            let c11 = varNewF(f32(b, 0.0));
+
+            forRange(b, i32(b, 0), i32(b, 3), (ii) -> {
+                let wx = taichi.edsl.selectF(eqI(ii, i32(b, 0)), wx0, taichi.edsl.selectF(eqI(ii, i32(b, 1)), wx1, wx2));
+                forRange(b, i32(b, 0), i32(b, 3), (jj) -> {
+                    let wy = taichi.edsl.selectF(eqI(jj, i32(b, 0)), wy0, taichi.edsl.selectF(eqI(jj, i32(b, 1)), wy1, wy2));
+                    let w = wx * wy;
+                    let gv = vec2(sRead2(hg, bx + ii, by + jj, 0), sRead2(hg, bx + ii, by + jj, 1));
+                    let dpos = vec2(i2f(ii) - fx, i2f(jj) - fy);
+                    varAddF(nvx, w * gv.x);
+                    varAddF(nvy, w * gv.y);
+                    let scale = f32(b, 4.0) * invDxE * w;
+                    let term = scale * outer2(gv, dpos);
+                    varAddF(c00, term.m00);
+                    varAddF(c01, term.m01);
+                    varAddF(c10, term.m10);
+                    varAddF(c11, term.m11)
+                })
+            });
+
+            let newV = vec2(varGetF(nvx), varGetF(nvy));
+            let newX = xp + dtE * newV;
+            let newC = mat2(varGetF(c00), varGetF(c01), varGetF(c10), varGetF(c11));
+            let newF = (mat2Identity(b) + dtE * newC) * fp;
+
+            sWrite1(hp, p, 0, newX.x);
+            sWrite1(hp, p, 1, newX.y);
+            sWrite1(hp, p, 2, newV.x);
+            sWrite1(hp, p, 3, newV.y);
+            sWrite1(hp, p, 4, newC.m00);
+            sWrite1(hp, p, 5, newC.m01);
+            sWrite1(hp, p, 6, newC.m10);
+            sWrite1(hp, p, 7, newC.m11);
+            sWrite1(hp, p, 8, newF.m00);
+            sWrite1(hp, p, 9, newF.m01);
+            sWrite1(hp, p, 10, newF.m10);
+            sWrite1(hp, p, 11, newF.m11)
+        });
+
+        cellSet(step, cellGet(step) + 1)
+    };
+    sync(dev);
+
+    // Compute center-of-mass Y, mean Vy, and sanity check bounds
+    let sumY = cellNew(0.0);
+    let sumVy = cellNew(0.0);
+    let allInBounds = cellNew(true);
+    let k = cellNew(0);
+    while (cellGet(k) < nParticles) {
+        let pid = cellGet(k);
+        let x = sfGet1(particles, pid, 0);
+        let y = sfGet1(particles, pid, 1);
+        let vy = sfGet1(particles, pid, 3);
+        if (x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) cellSet(allInBounds, false) else ();
+        cellSet(sumY, cellGet(sumY) + y);
+        cellSet(sumVy, cellGet(sumVy) + vy);
+        cellSet(k, pid + 1)
+    };
+    let meanY = cellGet(sumY) / intToFloat(nParticles);
+    let meanVy = cellGet(sumVy) / intToFloat(nParticles);
+    (meanY, meanVy, cellGet(allInBounds))
+}
+
+// ============================================================================
+// Main Test Runner
+// ============================================================================
+
+def main(): Void = {
+    printLn("=== taichi.gsa Phase 1 MVP Test Suite ===");
+    printLn("[CPU Backend]");
+    testZeroRecompile(Cpu, "CPU");
+    testAtomicScatter(Cpu, "CPU");
+    let cpuLayoutSum = testLayoutDecoupling(Cpu, "CPU");
+    testTiledReduction(Cpu, "CPU");
+    let (cpuY, cpuVy, cpuBounds) = runMpm88(Cpu, SoA, 25);
+    let (cpuY_aos, _, _) = runMpm88(Cpu, AoS, 25);
+    check("CPU MPM88 gravity descent & in-bounds (meanY=" + floatToStr(cpuY) + ", meanVy=" + floatToStr(cpuVy) + ")",
+          cpuBounds && cpuY < 0.59 && cpuVy < -0.5);
+    check("CPU MPM88 SoA == AoS", approxEq(cpuY, cpuY_aos, 1.0e-5));
+
+    if (metalAvailable()) {
+        printLn("[Apple Metal GPU Backend (Zero-C)]");
+        let gpu = Metal(0);
+        testZeroRecompile(gpu, "Metal");
+        testAtomicScatter(gpu, "Metal");
+        let gpuLayoutSum = testLayoutDecoupling(gpu, "Metal");
+        check("CPU vs Metal SNode layout parity", approxEq(cpuLayoutSum, gpuLayoutSum, 1.0e-4));
+        testTiledReduction(gpu, "Metal");
+        let (gpuY, gpuVy, gpuBounds) = runMpm88(gpu, SoA, 25);
+        let (gpuY_aos, _, _) = runMpm88(gpu, AoS, 25);
+        check("Metal MPM88 gravity descent & in-bounds (meanY=" + floatToStr(gpuY) + ", meanVy=" + floatToStr(gpuVy) + ")",
+              gpuBounds && gpuY < 0.59 && gpuVy < -0.5);
+        check("Metal MPM88 SoA == AoS", approxEq(gpuY, gpuY_aos, 1.0e-5));
+        check("CPU vs Metal MPM88 25-step trajectory parity", approxEq(cpuY, gpuY, 1.0e-4) && approxEq(cpuVy, gpuVy, 1.0e-3))
+    } else {
+        printLn("[Metal not available on this host, skipping GPU checks]")
+    };
+
+    printLn("Cache stats: compiles=" + intToStr(totalCompileCount()) + ", hits=" + intToStr(totalCacheHits()));
+    if (cellGet(gFailed) > 0) {
+        printLn("FAILED: " + intToStr(cellGet(gFailed)) + " check(s)");
+        sys.proc.exit(1)
+    } else {
+        printLn("ALL PASSED!")
+    }
+}

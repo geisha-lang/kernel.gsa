@@ -1,0 +1,258 @@
+// Pure-Geisha Apple Metal compute runtime (`taichi.metal`).
+// ZERO lines of C/ObjC on macOS: talks directly to Metal via ARM64 `objc_msgSend`.
+// Features:
+// - Unified Memory (`MTLResourceStorageModeShared = 0`) zero-copy CPU/GPU buffers
+// - GC-managed `MTLBuffer` lifetimes via `foreignPtrNew(..., dlsym("objc_release"), nbytes)`
+// - Deferred `MTLCommandBuffer` batching with automatic keep-alive until `metalSync()`
+// - Runtime MSL compilation (`newLibraryWithSource:options:error:`) with error reporting
+// - Both 1D element dispatch (`dispatchThreads`) and tiled threadgroup dispatch (`dispatchThreadgroups`)
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet}
+
+extern "MTLCreateSystemDefaultDevice" def c_mtl_default_device(): Ptr
+extern "objc_getClass" def c_objc_class(name: String): Ptr
+extern "sel_registerName" def c_sel(name: String): Ptr
+extern "objc_autoreleasePoolPush" def c_pool_push(): Ptr
+extern "objc_autoreleasePoolPop" def c_pool_pop(pool: Ptr): Void
+extern "dlsym" def c_dlsym(handle: Ptr, sym: String): Ptr
+extern noalloc "gc_foreign_ptr_get" def c_fp_raw(fp: ForeignPtr): Ptr
+extern noalloc "gc_foreign_ptr_get" def c_fp_raw_i64(fp: ForeignPtr): Int64
+
+extern "objc_msgSend" def msg0(obj: Ptr, sel: Ptr): Ptr
+extern "objc_msgSend" def msg0_v(obj: Ptr, sel: Ptr): Void
+extern "objc_msgSend" def msg1_p(obj: Ptr, sel: Ptr, a: Ptr): Ptr
+extern "objc_msgSend" def msg1_v_p(obj: Ptr, sel: Ptr, a: Ptr): Void
+extern "objc_msgSend" def msg1_str(obj: Ptr, sel: Ptr, s: String): Ptr
+extern "objc_msgSend" def msg2_i64(obj: Ptr, sel: Ptr, a: Int64, b: Int64): Ptr
+extern "objc_msgSend" def msg2_pp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr): Ptr
+extern "objc_msgSend" def msg3_ppp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr, c: Ptr): Ptr
+extern "objc_msgSend" def msg3_ppsp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr, c: ScopedPtr): Ptr
+extern "objc_msgSend" def msg3_v_pi64i64(obj: Ptr, sel: Ptr, a: Ptr, b: Int64, c: Int64): Void
+extern "objc_msgSend" def msg3_v_spi64i64(obj: Ptr, sel: Ptr, a: ScopedPtr, b: Int64, c: Int64): Void
+extern "objc_msgSend" def msg2_v_spsp(obj: Ptr, sel: Ptr, a: ScopedPtr, b: ScopedPtr): Void
+
+data MetalCtx {
+    device: Ptr,
+    queue: Ptr,
+    objcReleaseFn: Ptr,
+    pendingCmd: Cell (Option Ptr),
+    keepAlive: Vec ForeignPtr,
+}
+
+def gMetalCtx: Cell (Option MetalCtx) = cellNew(None)
+def gMetalInited: Cell Bool = cellNew(false)
+
+def nsString(s: String): Ptr =
+    msg1_str(c_objc_class("NSString"), c_sel("stringWithUTF8String:"), s)
+
+def getMetalCtx(): Option MetalCtx =
+    if (cellGet(gMetalInited)) cellGet(gMetalCtx)
+    else {
+        cellSet(gMetalInited, true);
+        let pool = c_pool_push();
+        let dev = c_mtl_default_device();
+        if (ptrIsNull(dev)) {
+            c_pool_pop(pool);
+            None
+        } else {
+            let queue = msg0(dev, c_sel("newCommandQueue"));
+            let relFn = c_dlsym(ptrNull(), "objc_release");
+            let ctx = MetalCtx {
+                device: dev,
+                queue: queue,
+                objcReleaseFn: relFn,
+                pendingCmd: cellNew(None),
+                keepAlive: vecNew(),
+            };
+            cellSet(gMetalCtx, Some(ctx));
+            c_pool_pop(pool);
+            Some(ctx)
+        }
+    }
+
+pub def metalAvailable(): Bool = match getMetalCtx() {
+    Some(_) -> true,
+    None -> false,
+}
+
+pub def fpRawI64(fp: ForeignPtr): Int64 = c_fp_raw_i64(fp)
+
+def ensureCmdBuf(ctx: MetalCtx): Ptr = match cellGet(ctx.pendingCmd) {
+    Some(cb) -> cb,
+    None -> {
+        let cb = msg0(ctx.queue, c_sel("commandBuffer"));
+        let _ = msg0(cb, c_sel("retain"));
+        cellSet(ctx.pendingCmd, Some(cb));
+        cb
+    },
+}
+
+pub def metalSync(): Void = match getMetalCtx() {
+    None -> (),
+    Some(ctx) -> match cellGet(ctx.pendingCmd) {
+        None -> (),
+        Some(cb) -> {
+            let pool = c_pool_push();
+            msg0_v(cb, c_sel("commit"));
+            msg0_v(cb, c_sel("waitUntilCompleted"));
+            msg0_v(cb, c_sel("release"));
+            cellSet(ctx.pendingCmd, None);
+            vecClear(ctx.keepAlive);
+            c_pool_pop(pool)
+        },
+    },
+}
+
+// Allocate Unified Memory MTLBuffer (MTLResourceStorageModeShared = 0).
+// Returns (cpuViewForeignPtr, Some(gpuOwnerForeignPtr)).
+pub def metalAllocShared(nbytes: Int64): (ForeignPtr, Option ForeignPtr) = match getMetalCtx() {
+    None -> (foreignPtrAlloc(if (nbytes > intToI64(0)) nbytes else intToI64(4)), None),
+    Some(ctx) -> {
+        let sz = if (nbytes > intToI64(0)) nbytes else intToI64(64);
+        let mtlBuf = msg2_i64(ctx.device, c_sel("newBufferWithLength:options:"), sz, intToI64(0));
+        let contentsPtr = msg0(mtlBuf, c_sel("contents"));
+        let gpuOwner = foreignPtrNew(mtlBuf, ctx.objcReleaseFn, sz);
+        let cpuView = foreignPtrNew(contentsPtr, ptrNull(), intToI64(0));
+        (cpuView, Some(gpuOwner))
+    },
+}
+
+def unwrapGpuBuf(ctx: MetalCtx, gpuOpt: Option ForeignPtr): Ptr = match gpuOpt {
+    Some(fp) -> {
+        vecPush(ctx.keepAlive, fp);
+        c_fp_raw(fp)
+    },
+    None -> ptrNull(),
+}
+
+// Compile an MSL source string and extract `fnName` into an MTLComputePipelineState*.
+// Prints NSError description to stderr on compilation failure.
+pub def metalCompileKernel(src: String, fnName: String): Ptr = match getMetalCtx() {
+    None -> ptrNull(),
+    Some(ctx) -> {
+        let pool = c_pool_push();
+        let srcNs = nsString(src);
+        let res = withAlloca(8, (errSp) -> {
+            scopedPtrWriteI64Le(errSp, intToI64(0), intToI64(0));
+            let lib = msg3_ppsp(ctx.device, c_sel("newLibraryWithSource:options:error:"), srcNs, ptrNull(), errSp);
+            if (ptrIsNull(lib)) {
+                let errI64 = scopedPtrReadI64Le(errSp, intToI64(0));
+                if (errI64 != intToI64(0)) {
+                    printLn("[taichi.metal] MSL compilation failed for " + fnName)
+                } else ();
+                ptrNull()
+            } else {
+                let fnObj = msg1_p(lib, c_sel("newFunctionWithName:"), nsString(fnName));
+                if (ptrIsNull(fnObj)) {
+                    msg0_v(lib, c_sel("release"));
+                    printLn("[taichi.metal] MSL function not found: " + fnName);
+                    ptrNull()
+                } else {
+                    let pso = msg2_pp(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, ptrNull());
+                    msg0_v(fnObj, c_sel("release"));
+                    msg0_v(lib, c_sel("release"));
+                    pso
+                }
+            }
+        });
+        c_pool_pop(pool);
+        res
+    },
+}
+
+// ARM64 AAPCS64 passes >16B structs (`MTLSize` = 24B) indirectly by pointer.
+def dispatchThreads1d(enc: Ptr, totalThreads: Int, tgSize: Int): Void = {
+    let tg = if (totalThreads < tgSize) (if (totalThreads > 0) totalThreads else 1) else tgSize;
+    withAlloca(24, (gridSz) ->
+        withAlloca(24, (tgSz) -> {
+            scopedPtrWriteI64Le(gridSz, intToI64(0), intToI64(totalThreads));
+            scopedPtrWriteI64Le(gridSz, intToI64(8), intToI64(1));
+            scopedPtrWriteI64Le(gridSz, intToI64(16), intToI64(1));
+            scopedPtrWriteI64Le(tgSz, intToI64(0), intToI64(tg));
+            scopedPtrWriteI64Le(tgSz, intToI64(8), intToI64(1));
+            scopedPtrWriteI64Le(tgSz, intToI64(16), intToI64(1));
+            msg2_v_spsp(enc, c_sel("dispatchThreads:threadsPerThreadgroup:"), gridSz, tgSz)
+        })
+    )
+}
+
+def dispatchGroups1d(enc: Ptr, nGroups: Int, tgSize: Int): Void =
+    withAlloca(24, (gridSz) ->
+        withAlloca(24, (tgSz) -> {
+            scopedPtrWriteI64Le(gridSz, intToI64(0), intToI64(if (nGroups > 0) nGroups else 1));
+            scopedPtrWriteI64Le(gridSz, intToI64(8), intToI64(1));
+            scopedPtrWriteI64Le(gridSz, intToI64(16), intToI64(1));
+            scopedPtrWriteI64Le(tgSz, intToI64(0), intToI64(tgSize));
+            scopedPtrWriteI64Le(tgSz, intToI64(8), intToI64(1));
+            scopedPtrWriteI64Le(tgSz, intToI64(16), intToI64(1));
+            msg2_v_spsp(enc, c_sel("dispatchThreadgroups:threadsPerThreadgroup:"), gridSz, tgSz)
+        })
+    )
+
+// Dispatch a compiled Metal compute kernel.
+// Buffer layout expected by generated MSL:
+//   buffer(0 .. nBufs-1): user field buffers
+//   buffer(nBufs):        constant float* sc   (scalar uniforms, always >= 4 bytes)
+//   buffer(nBufs + 1):    constant uint* dims  (gridX, blockSize, reserved, reserved)
+pub def metalDispatch(
+    pso: Ptr,
+    gpuBufs: Vec (Option ForeignPtr),
+    scalars: Vec Float32,
+    gridX: Int,
+    blockSize: Int,
+    byGroups: Bool
+): Void = match getMetalCtx() {
+    None -> (),
+    Some(ctx) -> if (ptrIsNull(pso) || gridX <= 0) () else {
+        let pool = c_pool_push();
+        let cb = ensureCmdBuf(ctx);
+        let enc = msg0(cb, c_sel("computeCommandEncoder"));
+        msg1_v_p(enc, c_sel("setComputePipelineState:"), pso);
+        let selBuf = c_sel("setBuffer:offset:atIndex:");
+        let selBytes = c_sel("setBytes:length:atIndex:");
+
+        let nBufs = vecLen(gpuBufs);
+        let bi = cellNew(0);
+        while (cellGet(bi) < nBufs) {
+            let idx = cellGet(bi);
+            match vecGet(gpuBufs, idx) {
+                Some(gOpt) -> msg3_v_pi64i64(enc, selBuf, unwrapGpuBuf(ctx, gOpt), intToI64(0), intToI64(idx)),
+                None -> (),
+            };
+            cellSet(bi, idx + 1)
+        };
+
+        let nSc = vecLen(scalars);
+        let scBytes = if (nSc > 0) nSc * 4 else 4;
+        withAlloca(scBytes, (scSp) -> {
+            if (nSc == 0) scopedPtrWriteF32Le(scSp, 0, floatToF32(0.0))
+            else {
+                let si = cellNew(0);
+                while (cellGet(si) < nSc) {
+                    let idx = cellGet(si);
+                    match vecGet(scalars, idx) {
+                        Some(v) -> scopedPtrWriteF32Le(scSp, idx * 4, v),
+                        None -> (),
+                    };
+                    cellSet(si, idx + 1)
+                }
+            };
+            msg3_v_spi64i64(enc, selBytes, scSp, intToI64(scBytes), intToI64(nBufs))
+        });
+
+        withAlloca(16, (dimSp) -> {
+            scopedPtrWriteI32Le(dimSp, 0, gridX);
+            scopedPtrWriteI32Le(dimSp, 4, blockSize);
+            scopedPtrWriteI32Le(dimSp, 8, 1);
+            scopedPtrWriteI32Le(dimSp, 12, 1);
+            msg3_v_spi64i64(enc, selBytes, dimSp, intToI64(16), intToI64(nBufs + 1))
+        });
+
+        if (byGroups) dispatchGroups1d(enc, gridX, blockSize)
+        else dispatchThreads1d(enc, gridX, blockSize);
+
+        msg0_v(enc, c_sel("endEncoding"));
+        c_pool_pop(pool)
+    },
+}
