@@ -1,7 +1,6 @@
 // Zero-overhead Vec2 & Mat2 eDSL value types (`kernel.linalg`).
-// Expands purely to scalar SSA `ExprF` nodes with Open Concept operator overloading.
+// Supports natural operator overloading including mixed Float * Vec2 and Float * Mat2.
 
-use kernel.ir.KBuilder
 use kernel.edsl.{ExprF, f32, kSqrt}
 
 pub data Vec2 {
@@ -10,7 +9,7 @@ pub data Vec2 {
 }
 
 pub def vec2(x: ExprF, y: ExprF): Vec2 = Vec2 { x: x, y: y }
-pub def vec2Zero(b: KBuilder): Vec2 = Vec2 { x: f32(b, 0.0), y: f32(b, 0.0) }
+pub def vec2Zero(): Vec2 = Vec2 { x: f32(0.0), y: f32(0.0) }
 pub def vec2Splat(v: ExprF): Vec2 = Vec2 { x: v, y: v }
 
 pub instance Add Vec2 Vec2 Vec2 {
@@ -28,6 +27,12 @@ pub instance Mul ExprF Vec2 Vec2 {
 pub instance Mul Vec2 ExprF Vec2 {
     def (*)(v: Vec2, s: ExprF): Vec2 = Vec2 { x: v.x * s, y: v.y * s }
 }
+pub instance Mul Float Vec2 Vec2 {
+    def (*)(s: Float, v: Vec2): Vec2 = { let e = f32(s); Vec2 { x: e * v.x, y: e * v.y } }
+}
+pub instance Mul Vec2 Float Vec2 {
+    def (*)(v: Vec2, s: Float): Vec2 = { let e = f32(s); Vec2 { x: v.x * e, y: v.y * e } }
+}
 pub instance Neg Vec2 {
     def neg(v: Vec2): Vec2 = Vec2 { x: -v.x, y: -v.y }
 }
@@ -43,11 +48,11 @@ pub data Mat2 {
 pub def mat2(m00: ExprF, m01: ExprF, m10: ExprF, m11: ExprF): Mat2 =
     Mat2 { m00: m00, m01: m01, m10: m10, m11: m11 }
 
-pub def mat2Identity(b: KBuilder): Mat2 =
-    Mat2 { m00: f32(b, 1.0), m01: f32(b, 0.0), m10: f32(b, 0.0), m11: f32(b, 1.0) }
+pub def mat2Identity(): Mat2 =
+    Mat2 { m00: f32(1.0), m01: f32(0.0), m10: f32(0.0), m11: f32(1.0) }
 
-pub def mat2Zero(b: KBuilder): Mat2 =
-    Mat2 { m00: f32(b, 0.0), m01: f32(b, 0.0), m10: f32(b, 0.0), m11: f32(b, 0.0) }
+pub def mat2Zero(): Mat2 =
+    Mat2 { m00: f32(0.0), m01: f32(0.0), m10: f32(0.0), m11: f32(0.0) }
 
 pub instance Add Mat2 Mat2 Mat2 {
     def (+)(a: Mat2, c: Mat2): Mat2 = Mat2 {
@@ -77,6 +82,20 @@ pub instance Mul Mat2 ExprF Mat2 {
     }
 }
 
+pub instance Mul Float Mat2 Mat2 {
+    def (*)(s: Float, a: Mat2): Mat2 = {
+        let e = f32(s);
+        Mat2 { m00: e * a.m00, m01: e * a.m01, m10: e * a.m10, m11: e * a.m11 }
+    }
+}
+
+pub instance Mul Mat2 Float Mat2 {
+    def (*)(a: Mat2, s: Float): Mat2 = {
+        let e = f32(s);
+        Mat2 { m00: a.m00 * e, m01: a.m01 * e, m10: a.m10 * e, m11: a.m11 * e }
+    }
+}
+
 pub instance Mul Mat2 Vec2 Vec2 {
     def (*)(a: Mat2, v: Vec2): Vec2 = Vec2 {
         x: a.m00 * v.x + a.m01 * v.y,
@@ -102,9 +121,8 @@ pub def mat2Transpose(a: Mat2): Mat2 =
 pub def mat2Det(a: Mat2): ExprF =
     a.m00 * a.m11 - a.m01 * a.m10
 
-// Inverse-transpose F^{-T}, used directly by Neo-Hookean elasticity P = mu*(F - F^{-T}) + lam*log(J)*F^{-T}.
 pub def mat2InvT(a: Mat2): Mat2 = {
-    let invDet = f32(a.m00.b, 1.0) / mat2Det(a);
+    let invDet = 1.0 / mat2Det(a);
     Mat2 {
         m00:  a.m11 * invDet,
         m01: -a.m10 * invDet,

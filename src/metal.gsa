@@ -1,11 +1,5 @@
 // Pure-Geisha Apple Metal compute runtime (`kernel.metal`).
 // ZERO lines of C/ObjC on macOS: talks directly to Metal via ARM64 `objc_msgSend`.
-// Features:
-// - Unified Memory (`MTLResourceStorageModeShared = 0`) zero-copy CPU/GPU buffers
-// - GC-managed `MTLBuffer` lifetimes via `foreignPtrNew(..., dlsym("objc_release"), nbytes)`
-// - Deferred `MTLCommandBuffer` batching with automatic keep-alive until `metalSync()`
-// - Runtime MSL compilation (`newLibraryWithSource:options:error:`) with error reporting
-// - Both 1D element dispatch (`dispatchThreads`) and tiled threadgroup dispatch (`dispatchThreadgroups`)
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet}
@@ -17,7 +11,6 @@ extern "objc_autoreleasePoolPush" def c_pool_push(): Ptr
 extern "objc_autoreleasePoolPop" def c_pool_pop(pool: Ptr): Void
 extern "dlsym" def c_dlsym(handle: Ptr, sym: String): Ptr
 extern noalloc "gc_foreign_ptr_get" def c_fp_raw(fp: ForeignPtr): Ptr
-extern noalloc "gc_foreign_ptr_get" def c_fp_raw_i64(fp: ForeignPtr): Int64
 
 extern "objc_msgSend" def msg0(obj: Ptr, sel: Ptr): Ptr
 extern "objc_msgSend" def msg0_v(obj: Ptr, sel: Ptr): Void
@@ -26,7 +19,6 @@ extern "objc_msgSend" def msg1_v_p(obj: Ptr, sel: Ptr, a: Ptr): Void
 extern "objc_msgSend" def msg1_str(obj: Ptr, sel: Ptr, s: String): Ptr
 extern "objc_msgSend" def msg2_i64(obj: Ptr, sel: Ptr, a: Int64, b: Int64): Ptr
 extern "objc_msgSend" def msg2_pp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr): Ptr
-extern "objc_msgSend" def msg3_ppp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr, c: Ptr): Ptr
 extern "objc_msgSend" def msg3_ppsp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr, c: ScopedPtr): Ptr
 extern "objc_msgSend" def msg3_v_pi64i64(obj: Ptr, sel: Ptr, a: Ptr, b: Int64, c: Int64): Void
 extern "objc_msgSend" def msg3_v_spi64i64(obj: Ptr, sel: Ptr, a: ScopedPtr, b: Int64, c: Int64): Void
@@ -76,8 +68,6 @@ pub def metalAvailable(): Bool = match getMetalCtx() {
     None -> false,
 }
 
-pub def fpRawI64(fp: ForeignPtr): Int64 = c_fp_raw_i64(fp)
-
 def ensureCmdBuf(ctx: MetalCtx): Ptr = match cellGet(ctx.pendingCmd) {
     Some(cb) -> cb,
     None -> {
@@ -104,8 +94,6 @@ pub def metalSync(): Void = match getMetalCtx() {
     },
 }
 
-// Allocate Unified Memory MTLBuffer (MTLResourceStorageModeShared = 0).
-// Returns (cpuViewForeignPtr, Some(gpuOwnerForeignPtr)).
 pub def metalAllocShared(nbytes: Int64): (ForeignPtr, Option ForeignPtr) = match getMetalCtx() {
     None -> (foreignPtrAlloc(if (nbytes > intToI64(0)) nbytes else intToI64(4)), None),
     Some(ctx) -> {
@@ -126,8 +114,6 @@ def unwrapGpuBuf(ctx: MetalCtx, gpuOpt: Option ForeignPtr): Ptr = match gpuOpt {
     None -> ptrNull(),
 }
 
-// Compile an MSL source string and extract `fnName` into an MTLComputePipelineState*.
-// Prints NSError description to stderr on compilation failure.
 pub def metalCompileKernel(src: String, fnName: String): Ptr = match getMetalCtx() {
     None -> ptrNull(),
     Some(ctx) -> {
@@ -161,7 +147,6 @@ pub def metalCompileKernel(src: String, fnName: String): Ptr = match getMetalCtx
     },
 }
 
-// ARM64 AAPCS64 passes >16B structs (`MTLSize` = 24B) indirectly by pointer.
 def dispatchThreads1d(enc: Ptr, totalThreads: Int, tgSize: Int): Void = {
     let tg = if (totalThreads < tgSize) (if (totalThreads > 0) totalThreads else 1) else tgSize;
     withAlloca(24, (gridSz) ->
@@ -193,12 +178,12 @@ def dispatchGroups1d(enc: Ptr, nGroups: Int, tgSize: Int): Void =
 // Dispatch a compiled Metal compute kernel.
 // Buffer layout expected by generated MSL:
 //   buffer(0 .. nBufs-1): user field buffers
-//   buffer(nBufs):        constant float* sc   (scalar uniforms, always >= 4 bytes)
-//   buffer(nBufs + 1):    constant uint* dims  (gridX, blockSize, reserved, reserved)
+//   buffer(nBufs):        constant uint* sc    (lossless 32-bit uniform bits for f32/i32)
+//   buffer(nBufs + 1):    constant int* dims   (gridX, blockSize, 1, 1)
 pub def metalDispatch(
     pso: Ptr,
     gpuBufs: Vec (Option ForeignPtr),
-    scalars: Vec Float32,
+    scalarBits: Vec Int,
     gridX: Int,
     blockSize: Int,
     byGroups: Bool
@@ -223,16 +208,16 @@ pub def metalDispatch(
             cellSet(bi, idx + 1)
         };
 
-        let nSc = vecLen(scalars);
+        let nSc = vecLen(scalarBits);
         let scBytes = if (nSc > 0) nSc * 4 else 4;
         withAlloca(scBytes, (scSp) -> {
-            if (nSc == 0) scopedPtrWriteF32Le(scSp, 0, floatToF32(0.0))
+            if (nSc == 0) scopedPtrWriteI32Le(scSp, 0, 0)
             else {
                 let si = cellNew(0);
                 while (cellGet(si) < nSc) {
                     let idx = cellGet(si);
-                    match vecGet(scalars, idx) {
-                        Some(v) -> scopedPtrWriteF32Le(scSp, idx * 4, v),
+                    match vecGet(scalarBits, idx) {
+                        Some(bits) -> scopedPtrWriteI32Le(scSp, idx * 4, bits),
                         None -> (),
                     };
                     cellSet(si, idx + 1)

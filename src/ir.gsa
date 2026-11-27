@@ -1,16 +1,18 @@
-// Structured SSA Kernel IR (`kernel.ir`).
+// Structured SSA Kernel IR & Implicit Active Builder Stack (`kernel.ir`).
 //
 // Design:
 // - Structured control flow (SIf / SFor / SWhile / SBarrier) -> 1:1 lowering to MSL, CUDA C, C11, WGSL
-// - Shape-Agnostic & Scalar-Lifted: runtime scalars live in uniform `sc[]` slots (zero recompile on value change!)
-// - Content-addressed topology signature (`sha256Hex`) for instant pipeline & dylib caching
+// - Shape-Agnostic & Scalar-Lifted: lossless 32-bit uniform `sc[]` slots (zero recompile on value change!)
+// - Auto-captured buffers: `useField` records `RawBuf` directly into `KBuilder.capturedBufs` (zero slot mismatch!)
+// - Implicit active builder stack so eDSL calls need no explicit `b` plumbing
 
 use std.generic
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet}
 use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
 use std.str.intToStr
 use std.sha256.sha256Hex
+use kernel.device.{RawBuf, f32ToBits}
 
 pub data ScalarTy : Eq {
     TyF32,
@@ -65,35 +67,34 @@ pub data AtomicOp : Eq {
 }
 
 pub data RVal {
-    RvScalarF32(Int),                   // uniform sc[slot] as f32
-    RvScalarI32(Int),                   // uniform sc[slot] bitcast/int as i32
-    RvLitI32(Int),                      // compile-time int literal (strides, static bounds)
-    RvLitF32(Int),                      // compile-time f32 constant (stored in uniform slot; alias)
+    RvScalarF32(Int),                   // bitcast<f32>(sc[slot])
+    RvScalarI32(Int),                   // bitcast<i32>(sc[slot])
+    RvLitI32(Int),                      // compile-time int literal
     RvLitBool(Bool),
-    RvThreadId,                         // global 1D thread index
-    RvBlockId,                          // threadgroup / block index
-    RvLocalId,                          // thread index within threadgroup
-    RvGridDim,                          // dims[0]: total elements (LaunchElements) or num blocks (LaunchBlocks)
-    RvBlockDim,                         // dims[1]: threads per threadgroup
+    RvThreadId,
+    RvBlockId,
+    RvLocalId,
+    RvGridDim,
+    RvBlockDim,
     RvUnary(UnaryOp, Int),
     RvBinary(BinOp, Int, Int),
     RvSelect(Int, Int, Int),
-    RvLoadLocal(Int),                   // load from SAlloca(varId)
-    RvLoadBuf(Int, ScalarTy, Int),      // bufSlot, elemTy, linearIdxId
-    RvLoadShared(Int, ScalarTy, Int),   // sharedSlot, elemTy, idxId
+    RvLoadLocal(Int),
+    RvLoadBuf(Int, ScalarTy, Int),
+    RvLoadShared(Int, ScalarTy, Int),
 }
 
 pub data Stmt {
     SLet(Int, ScalarTy, RVal),
-    SAlloca(Int, ScalarTy, Int),                  // varId, ty, initValId
-    SStoreLocal(Int, Int),                        // varId, valId
-    SStoreBuf(Int, ScalarTy, Int, Int),           // bufSlot, elemTy, linearIdxId, valId
-    SStoreShared(Int, ScalarTy, Int, Int),        // sharedSlot, elemTy, idxId, valId
-    SAtomic(AtomicOp, Int, ScalarTy, Int, Int),   // op, bufSlot, elemTy, linearIdxId, valId
-    SIf(Int, Vec Stmt, Vec Stmt),                 // condId, thenStmts, elseStmts
-    SFor(Int, Int, Int, Int, Vec Stmt),           // ivVarId, loId, hiId, stepId, body
-    SWhile(Vec Stmt, Int, Vec Stmt),              // condStmts, condValId, body
-    SBarrier,                                     // threadgroup_barrier / CPU phase barrier
+    SAlloca(Int, ScalarTy, Int),
+    SStoreLocal(Int, Int),
+    SStoreBuf(Int, ScalarTy, Int, Int),
+    SStoreShared(Int, ScalarTy, Int, Int),
+    SAtomic(AtomicOp, Int, ScalarTy, Int, Int),
+    SIf(Int, Vec Stmt, Vec Stmt),
+    SFor(Int, Int, Int, Int, Vec Stmt),
+    SWhile(Vec Stmt, Int, Vec Stmt),
+    SBarrier,
 }
 
 pub data SharedDecl {
@@ -103,8 +104,8 @@ pub data SharedDecl {
 }
 
 pub data LaunchMode : Eq {
-    LaunchElements,        // 1D element-parallel (auto grid/block)
-    LaunchBlocks(Int),     // explicit threadgroup size (for sharedMem + barrier kernels)
+    LaunchElements,
+    LaunchBlocks(Int),
 }
 
 pub data KernelIR {
@@ -118,17 +119,40 @@ pub data KernelIR {
     signature: String,
 }
 
-// Mutable IR builder used during eDSL tracing.
 pub data KBuilder {
     name: String,
     launchMode: LaunchMode,
     nextId: Cell Int,
     nextVar: Cell Int,
     bufTys: Vec ScalarTy,
+    capturedBufs: Vec RawBuf,
     sharedDecls: Vec SharedDecl,
-    scalars: Vec Float32,
+    scalarBits: Vec Int,
     hasBarrier: Cell Bool,
     blockStack: Vec (Vec Stmt),
+}
+
+// ============================================================================
+// Implicit Active Builder Stack (eliminates threading `b` everywhere!)
+// ============================================================================
+
+def gActiveBuilder: Cell (Option KBuilder) = cellNew(None)
+
+pub def withActiveBuilder(b: KBuilder, f: () -> a): a = {
+    let prev = cellGet(gActiveBuilder);
+    cellSet(gActiveBuilder, Some(b));
+    let res = f();
+    cellSet(gActiveBuilder, prev);
+    res
+}
+
+pub def activeBuilder(): KBuilder = match cellGet(gActiveBuilder) {
+    Some(b) -> b,
+    None -> {
+        printLn("[kernel.ir] FATAL: eDSL expression constructed outside compile/launch kernel scope");
+        sys.proc.exit(1);
+        builderNew("<invalid>", LaunchElements)
+    },
 }
 
 pub def builderNew(name: String, mode: LaunchMode): KBuilder = {
@@ -141,8 +165,9 @@ pub def builderNew(name: String, mode: LaunchMode): KBuilder = {
         nextId: cellNew(0),
         nextVar: cellNew(0),
         bufTys: vecNew(),
+        capturedBufs: vecNew(),
         sharedDecls: vecNew(),
-        scalars: vecNew(),
+        scalarBits: vecNew(),
         hasBarrier: cellNew(false),
         blockStack: stack,
     }
@@ -162,8 +187,6 @@ pub def builderPushBlock(b: KBuilder): Vec Stmt = {
     blk
 }
 
-// Pop top block from blockStack (rebuild Vec without last element since std.vec has no pop).
-// We keep a shallow stack (nesting depth <= 16), so copying pointers is O(depth).
 pub def builderPopBlock(b: KBuilder): Vec Stmt = {
     let n = vecLen(b.blockStack);
     let top = match vecGet(b.blockStack, n - 1) {
@@ -179,8 +202,7 @@ pub def builderPopBlock(b: KBuilder): Vec Stmt = {
         };
         cellSet(i, cellGet(i) + 1)
     };
-    // Copy back into b.blockStack
-    std.vec.vecClear(b.blockStack);
+    vecClear(b.blockStack);
     let j = cellNew(0);
     while (cellGet(j) < vecLen(kept)) {
         match vecGet(kept, cellGet(j)) {
@@ -208,15 +230,23 @@ pub def allocVarId(b: KBuilder): Int = {
     vid
 }
 
-pub def addBufSlot(b: KBuilder, ty: ScalarTy): Int = {
+// Auto-capture a RawBuf into the builder and return its bound slot index.
+pub def captureBufSlot(b: KBuilder, rb: RawBuf, ty: ScalarTy): Int = {
     let slot = vecLen(b.bufTys);
     vecPush(b.bufTys, ty);
+    vecPush(b.capturedBufs, rb);
     slot
 }
 
-pub def addScalarF32(b: KBuilder, v: Float32): Int = {
-    let slot = vecLen(b.scalars);
-    vecPush(b.scalars, v);
+pub def addScalarF32(b: KBuilder, v: Float): Int = {
+    let slot = vecLen(b.scalarBits);
+    vecPush(b.scalarBits, f32ToBits(v));
+    slot
+}
+
+pub def addScalarI32(b: KBuilder, v: Int): Int = {
+    let slot = vecLen(b.scalarBits);
+    vecPush(b.scalarBits, v);
     slot
 }
 
@@ -286,7 +316,6 @@ def sigRVal(sb: StringBuf, rv: RVal): Void = match rv {
     RvScalarF32(s) -> { bufPushStr(sb, "sf"); bufPushStr(sb, intToStr(s)) },
     RvScalarI32(s) -> { bufPushStr(sb, "si"); bufPushStr(sb, intToStr(s)) },
     RvLitI32(v) -> { bufPushStr(sb, "li"); bufPushStr(sb, intToStr(v)) },
-    RvLitF32(s) -> { bufPushStr(sb, "lf"); bufPushStr(sb, intToStr(s)) },
     RvLitBool(v) -> bufPushStr(sb, if (v) "lb1" else "lb0"),
     RvThreadId -> bufPushStr(sb, "tid"),
     RvBlockId -> bufPushStr(sb, "bid"),
@@ -389,6 +418,7 @@ pub def builderFinish(b: KBuilder): KernelIR = {
         None -> vecNew(),
     };
     let sb = bufNew();
+    bufPushStr(sb, "v2|");
     bufPushStr(sb, match b.launchMode {
         LaunchElements -> "M:E|",
         LaunchBlocks(bs) -> "M:B" + intToStr(bs) + "|",
@@ -418,7 +448,7 @@ pub def builderFinish(b: KBuilder): KernelIR = {
         cellSet(j, cellGet(j) + 1)
     };
     bufPushStr(sb, "|SC:");
-    bufPushStr(sb, intToStr(vecLen(b.scalars)));
+    bufPushStr(sb, intToStr(vecLen(b.scalarBits)));
     bufPushStr(sb, "|");
     sigStmts(sb, body);
     let sig = sha256Hex(bufToString(sb));
@@ -427,7 +457,7 @@ pub def builderFinish(b: KBuilder): KernelIR = {
         launchMode: b.launchMode,
         bufTys: b.bufTys,
         sharedDecls: b.sharedDecls,
-        numScalars: vecLen(b.scalars),
+        numScalars: vecLen(b.scalarBits),
         hasBarrier: cellGet(b.hasBarrier),
         body: body,
         signature: sig,

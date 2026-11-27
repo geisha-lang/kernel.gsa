@@ -12,7 +12,7 @@ use kernel.ir.{
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
     AtomicOp, AtomAdd, AtomMin, AtomMax,
-    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitF32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
+    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
     RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf, RvLoadShared,
     Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier
 }
@@ -32,10 +32,9 @@ def pushIndent(sb: StringBuf, depth: Int): Void = {
 }
 
 def emitMslRVal(sb: StringBuf, rv: RVal): Void = match rv {
-    RvScalarF32(s) -> { bufPushStr(sb, "sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "]") },
-    RvScalarI32(s) -> { bufPushStr(sb, "int(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
+    RvScalarF32(s) -> { bufPushStr(sb, "as_type<float>(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
+    RvScalarI32(s) -> { bufPushStr(sb, "as_type<int>(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
     RvLitI32(v) -> bufPushStr(sb, intToStr(v)),
-    RvLitF32(s) -> { bufPushStr(sb, "sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "]") },
     RvLitBool(v) -> bufPushStr(sb, if (v) "true" else "false"),
     RvThreadId -> bufPushStr(sb, "int(gs_tid)"),
     RvBlockId -> bufPushStr(sb, "int(gs_bid)"),
@@ -237,7 +236,7 @@ pub def emitMslKernel(ir: KernelIR): String = {
         bufPushStr(sb, " [[buffer("); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, ")]],\n");
         cellSet(i, idx + 1)
     };
-    bufPushStr(sb, "  constant float* sc [[buffer("); bufPushStr(sb, intToStr(nb)); bufPushStr(sb, ")]],\n");
+    bufPushStr(sb, "  constant uint* sc [[buffer("); bufPushStr(sb, intToStr(nb)); bufPushStr(sb, ")]],\n");
     bufPushStr(sb, "  constant int* dims [[buffer("); bufPushStr(sb, intToStr(nb + 1)); bufPushStr(sb, ")]],\n");
     bufPushStr(sb, "  uint gs_tid [[thread_position_in_grid]],\n");
     bufPushStr(sb, "  uint gs_bid [[threadgroup_position_in_grid]],\n");
@@ -248,7 +247,6 @@ pub def emitMslKernel(ir: KernelIR): String = {
         LaunchBlocks(_) -> bufPushStr(sb, "  if (int(gs_bid) >= dims[0]) return;\n"),
     };
 
-    // Declare threadgroup shared memory arrays
     let ns = vecLen(ir.sharedDecls);
     let j = cellNew(0);
     while (cellGet(j) < ns) {

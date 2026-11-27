@@ -1,18 +1,9 @@
-// Native CPU C11 Codegen + Dynamic Library Cache + Parallel Dispatch (`kernel.codegen_cpu`).
-//
-// Lowers structured SSA `KernelIR` to portable C11, compiles once with `clang -O3 -shared -fPIC`
-// into `~/.geisha/cache/kernel/<sha256>.dylib` (or `.so`), loads via `sys.ffi.dlOpen`/`dlSym`,
-// and dispatches chunks in parallel via Geisha's `parTabulate` thread pool.
-//
-// Supports BOTH:
-// 1. Barrier-free kernels (elementwise, MPM88, scatter/gather): tight SIMD-vectorizable C loops.
-// 2. Barrier / shared-memory tiled kernels: deterministic threadgroup phase simulation so
-//    `for`/`while` loops containing `barrier()` (e.g. tree reductions, tiled GEMM) run identically
-//    to Metal/CUDA on CPU while still executing distinct blocks in parallel!
+// Native CPU C11 Codegen + Dynamic Library Cache + Multi-Core Parallel Dispatch (`kernel.codegen_cpu`).
+// Completely decoupled from `kernel.metal`.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet}
 use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
 use std.str.intToStr
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
@@ -20,7 +11,7 @@ use sys.env.getEnv
 use sys.fs.{fileExists, mkdirAll, writeFileAtomic}
 use sys.proc.{command, run, ExitStatus, Exited}
 use sys.ffi.{dlOpen, dlSym}
-use kernel.metal.fpRawI64
+use kernel.device.fpRawI64
 use kernel.ir.{
     KernelIR, LaunchMode, LaunchElements, LaunchBlocks,
     ScalarTy, TyF32, TyI32, TyBool,
@@ -28,21 +19,20 @@ use kernel.ir.{
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
     AtomicOp, AtomAdd, AtomMin, AtomMax,
-    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitF32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
+    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
     RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf, RvLoadShared,
     Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier
 }
 
 // Uniform C ABI for all compiled CPU kernels:
-//   void k_main(void** bufs, const float* sc, int start_x, int end_x, int grid_x, int block_size)
+//   void k_main(void** bufs, const uint32_t* sc, int32_t start_x, int32_t end_x, int32_t grid_x, int32_t block_size)
 extern ptr noalloc def call_cpu_kernel(
     fnPtr: Ptr,
     bufs: ScopedPtr,
     scalars: ScopedPtr,
-    startX: Int,
-    endX: Int,
     gridX: Int,
-    blockSize: Int
+    blockSize: Int,
+    parThreshold: Int
 ): Void
 
 def cTy(ty: ScalarTy): String = match ty {
@@ -79,15 +69,10 @@ def stmtsContainBarrier(stmts: Vec Stmt): Bool = {
     cellGet(found)
 }
 
-// ============================================================================
-// Standard (Barrier-Free) C11 Emission
-// ============================================================================
-
 def emitCRVal(sb: StringBuf, rv: RVal, suffix: String): Void = match rv {
-    RvScalarF32(s) -> { bufPushStr(sb, "sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "]") },
+    RvScalarF32(s) -> { bufPushStr(sb, "gs_u32_to_f32(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
     RvScalarI32(s) -> { bufPushStr(sb, "(int32_t)(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
     RvLitI32(v) -> bufPushStr(sb, intToStr(v)),
-    RvLitF32(s) -> { bufPushStr(sb, "sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "]") },
     RvLitBool(v) -> bufPushStr(sb, if (v) "true" else "false"),
     RvThreadId -> bufPushStr(sb, "gs_tid"),
     RvBlockId -> bufPushStr(sb, "gs_bid"),
@@ -197,11 +182,6 @@ def emitCStmtsFlat(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
                 SAtomic(op, slot, ty, idx, valId) -> {
                     pushIndent(sb, depth);
                     match (op, ty) {
-                        (AtomAdd, TyF32) -> {
-                            bufPushStr(sb, "gs_atomic_add_f32(&b"); bufPushStr(sb, intToStr(slot));
-                            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
-                            bufPushStr(sb, "], v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n")
-                        },
                         (AtomAdd, TyI32) -> {
                             bufPushStr(sb, "gs_atomic_add_i32(&b"); bufPushStr(sb, intToStr(slot));
                             bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
@@ -260,11 +240,6 @@ def emitCStmtsFlat(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
     }
 }
 
-// ============================================================================
-// Barrier-Aware Threadgroup Phase Simulation (for sharedMem + barrier kernels)
-// ============================================================================
-
-// Pre-declare every SSA v<id>[BS] and local l<vid>[BS] at block scope so values live across barrier phases.
 def emitPhaseDecls(sb: StringBuf, stmts: Vec Stmt, bs: Int): Void = {
     let n = vecLen(stmts);
     let i = cellNew(0);
@@ -296,7 +271,6 @@ def emitPhaseDecls(sb: StringBuf, stmts: Vec Stmt, bs: Int): Void = {
     }
 }
 
-// Emit statements inside an active `for (gs_lid = 0; gs_lid < BS; ++gs_lid)` phase.
 def emitCStmtsIndexed(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
     let sfx = "[gs_lid]";
     let n = vecLen(stmts);
@@ -392,7 +366,6 @@ def emitCStmtsIndexed(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
     }
 }
 
-// Emit statements at block-level, splitting phases at every `SBarrier` and hoisting uniform loops containing barriers.
 def emitCPhased(sb: StringBuf, stmts: Vec Stmt, bs: Int, depth: Int): Void = {
     let phaseBuf: Vec Stmt = vecNew();
     let flushPhase = () -> {
@@ -404,7 +377,7 @@ def emitCPhased(sb: StringBuf, stmts: Vec Stmt, bs: Int, depth: Int): Void = {
             emitCStmtsIndexed(sb, phaseBuf, depth + 1);
             pushIndent(sb, depth);
             bufPushStr(sb, "}\n");
-            std.vec.vecClear(phaseBuf)
+            vecClear(phaseBuf)
         } else ()
     };
     let n = vecLen(stmts);
@@ -455,7 +428,8 @@ def emitCPhased(sb: StringBuf, stmts: Vec Stmt, bs: Int, depth: Int): Void = {
 
 pub def emitCpuKernelC(ir: KernelIR): String = {
     let sb = bufNew();
-    bufPushStr(sb, "#include <stdint.h>\n#include <stdbool.h>\n#include <math.h>\n#include <string.h>\n#include <stdatomic.h>\n\n");
+    bufPushStr(sb, "#include <stdint.h>\n#include <stdbool.h>\n#include <math.h>\n#include <string.h>\n#include <stdatomic.h>\n#include <pthread.h>\n\n");
+    bufPushStr(sb, "static inline float gs_u32_to_f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }\n");
     bufPushStr(sb, "static inline void gs_atomic_add_f32(float* ptr, float val) {\n");
     bufPushStr(sb, "  _Atomic uint32_t* addr = (_Atomic uint32_t*)ptr;\n");
     bufPushStr(sb, "  uint32_t expected = atomic_load_explicit(addr, memory_order_relaxed);\n");
@@ -467,7 +441,7 @@ pub def emitCpuKernelC(ir: KernelIR): String = {
     bufPushStr(sb, "  }\n}\n\n");
     bufPushStr(sb, "static inline void gs_atomic_add_i32(int32_t* ptr, int32_t val) {\n");
     bufPushStr(sb, "  atomic_fetch_add_explicit((_Atomic int32_t*)ptr, val, memory_order_relaxed);\n}\n\n");
-    bufPushStr(sb, "void k_main(void** bufs, const float* sc, int32_t start_x, int32_t end_x, int32_t grid_x, int32_t block_size) {\n");
+    bufPushStr(sb, "static void k_range(void** bufs, const uint32_t* sc, int32_t start_x, int32_t end_x, int32_t grid_x, int32_t block_size) {\n");
     bufPushStr(sb, "  (void)sc; (void)grid_x; (void)block_size;\n");
     let nb = vecLen(ir.bufTys);
     let i = cellNew(0);
@@ -520,12 +494,27 @@ pub def emitCpuKernelC(ir: KernelIR): String = {
             bufPushStr(sb, "  }\n")
         },
     };
+    bufPushStr(sb, "}\n\n");
+    bufPushStr(sb, "typedef struct { void** bufs; const uint32_t* sc; int32_t lo; int32_t hi; int32_t grid_x; int32_t block_size; } GsTask;\n");
+    bufPushStr(sb, "static void* gs_worker(void* arg) { GsTask* t = (GsTask*)arg; k_range(t->bufs, t->sc, t->lo, t->hi, t->grid_x, t->block_size); return NULL; }\n");
+    bufPushStr(sb, "void k_main(void** bufs, const uint32_t* sc, int32_t grid_x, int32_t block_size, int32_t par_thresh) {\n");
+    bufPushStr(sb, "  if (grid_x < par_thresh) { k_range(bufs, sc, 0, grid_x, grid_x, block_size); return; }\n");
+    bufPushStr(sb, "  int32_t nt = grid_x < 8 ? grid_x : 8;\n");
+    bufPushStr(sb, "  int32_t chunk = (grid_x + nt - 1) / nt;\n");
+    bufPushStr(sb, "  pthread_t th[8]; GsTask tasks[8]; int32_t spawned = 0;\n");
+    bufPushStr(sb, "  for (int32_t i = 0; i < nt - 1; ++i) {\n");
+    bufPushStr(sb, "    int32_t lo = i * chunk; int32_t hi = lo + chunk; if (hi > grid_x) hi = grid_x;\n");
+    bufPushStr(sb, "    if (lo < hi) { tasks[spawned] = (GsTask){ bufs, sc, lo, hi, grid_x, block_size }; pthread_create(&th[spawned], NULL, gs_worker, &tasks[spawned]); spawned++; }\n");
+    bufPushStr(sb, "  }\n");
+    bufPushStr(sb, "  int32_t last_lo = (nt - 1) * chunk;\n");
+    bufPushStr(sb, "  if (last_lo < grid_x) k_range(bufs, sc, last_lo, grid_x, grid_x, block_size);\n");
+    bufPushStr(sb, "  for (int32_t i = 0; i < spawned; ++i) pthread_join(th[i], NULL);\n");
     bufPushStr(sb, "}\n");
     bufToString(sb)
 }
 
 // ============================================================================
-// Disk & In-Memory Cache + `clang -O3 -shared` Compilation + Parallel Dispatch
+// Disk & In-Memory Cache + `clang -O3 -shared` Compilation + Multi-Core Dispatch
 // ============================================================================
 
 def gCpuHandles: StrMap Ptr = strMapNew()
@@ -554,13 +543,12 @@ pub def cpuCompileKernel(ir: KernelIR): Ptr = match strMapGet(gCpuHandles, ir.si
         if (needBuild) {
             let src = emitCpuKernelC(ir);
             let _ = writeFileAtomic(cPath, src);
-            let cmd = command("clang", ["-O3", "-shared", "-fPIC", "-mmacosx-version-min=14.0", cPath, "-o", libPath, "-lm"]);
+            let cmd = command("clang", ["-O3", "-shared", "-fPIC", "-mmacosx-version-min=14.0", cPath, "-o", libPath, "-lm", "-lpthread"]);
             match run(cmd) {
                 Ok(out) -> match out.status {
                     Exited(0) -> (),
                     _ -> {
-                        // Fallback without macOS-specific flag on Linux
-                        let cmd2 = command("clang", ["-O3", "-shared", "-fPIC", cPath, "-o", libPath, "-lm"]);
+                        let cmd2 = command("clang", ["-O3", "-shared", "-fPIC", cPath, "-o", libPath, "-lm", "-lpthread"]);
                         match run(cmd2) {
                             Ok(out2) -> match out2.status {
                                 Exited(0) -> (),
@@ -595,17 +583,20 @@ pub def cpuCompileKernel(ir: KernelIR): Ptr = match strMapGet(gCpuHandles, ir.si
     },
 }
 
+// Zero-allocation stack-alloca dispatch; C11 kernel fans out across up to 8 pthreads when gridX >= parThreshold.
 pub def cpuDispatch(
     fnPtr: Ptr,
     cpuBufs: Vec ForeignPtr,
-    scalars: Vec Float32,
+    scalarBits: Vec Int,
     gridX: Int,
-    blockSize: Int
+    blockSize: Int,
+    byGroups: Bool
 ): Void = if (ptrIsNull(fnPtr) || gridX <= 0) () else {
     let nBufs = vecLen(cpuBufs);
     let bufBytes = if (nBufs > 0) nBufs * 8 else 8;
-    let nSc = vecLen(scalars);
+    let nSc = vecLen(scalarBits);
     let scBytes = if (nSc > 0) nSc * 4 else 4;
+    let parThreshold = if (byGroups) 4 else 1024;
     withAlloca(bufBytes, (bufSp) ->
         withAlloca(scBytes, (scSp) -> {
             let bi = cellNew(0);
@@ -617,19 +608,19 @@ pub def cpuDispatch(
                 };
                 cellSet(bi, idx + 1)
             };
-            if (nSc == 0) scopedPtrWriteF32Le(scSp, 0, floatToF32(0.0))
+            if (nSc == 0) scopedPtrWriteI32Le(scSp, 0, 0)
             else {
                 let si = cellNew(0);
                 while (cellGet(si) < nSc) {
                     let idx = cellGet(si);
-                    match vecGet(scalars, idx) {
-                        Some(v) -> scopedPtrWriteF32Le(scSp, idx * 4, v),
+                    match vecGet(scalarBits, idx) {
+                        Some(bits) -> scopedPtrWriteI32Le(scSp, idx * 4, bits),
                         None -> (),
                     };
                     cellSet(si, idx + 1)
                 }
             };
-            call_cpu_kernel(fnPtr, bufSp, scSp, 0, gridX, gridX, blockSize)
+            call_cpu_kernel(fnPtr, bufSp, scSp, gridX, blockSize, parThreshold)
         })
     )
 }

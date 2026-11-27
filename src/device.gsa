@@ -1,8 +1,19 @@
-// Compute Device & Unified Memory Buffer (`kernel.device`).
+// Compute Device, Unified Memory Buffer & Lossless 32-bit Scalar Packing (`kernel.device`).
 
 use std.generic
 use std.option.{Option, Some, None}
 use kernel.metal.{metalAvailable, metalAllocShared, metalSync}
+
+extern noalloc "gc_foreign_ptr_get" def c_fp_raw_i64(fp: ForeignPtr): Int64
+
+pub def fpRawI64(fp: ForeignPtr): Int64 = c_fp_raw_i64(fp)
+
+// Lossless IEEE-754 float32 <-> 32-bit int bitcast via stack alloca (zero C glue).
+pub def f32ToBits(v: Float): Int =
+    withAlloca(4, (sp) -> {
+        scopedPtrWriteF32Le(sp, 0, floatToF32(v));
+        scopedPtrReadI32Le(sp, 0)
+    })
 
 pub data Device : Eq {
     Cpu,
@@ -25,7 +36,7 @@ pub def syncDevice(dev: Device): Void = match dev {
 // Raw typed 32-bit element buffer (Unified Memory on Metal, GC-managed ForeignPtr on CPU).
 pub data RawBuf {
     dev: Device,
-    len: Int,               // number of 32-bit elements (f32 or i32)
+    len: Int,
     cpuPtr: ForeignPtr,
     gpuOwner: Option ForeignPtr,
 }

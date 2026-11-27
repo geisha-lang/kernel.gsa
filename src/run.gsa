@@ -1,0 +1,111 @@
+// Kernel Compilation & Zero-Overhead Dispatch Engine (`kernel.run`).
+//
+// Clean separation between `compile*` (trace + hash + compile once) and `dispatch` (zero-trace,
+// zero-hash hot-loop execution), plus one-shot `launch*` conveniences.
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
+use kernel.device.{Device, Cpu, Metal, RawBuf, syncDevice}
+use kernel.metal.{metalCompileKernel, metalDispatch}
+use kernel.ir.{KernelIR, KBuilder, LaunchMode, LaunchElements, LaunchBlocks, builderNew, builderFinish, withActiveBuilder}
+use kernel.codegen_msl.emitMslKernel
+use kernel.codegen_cpu.{cpuCompileKernel, cpuDispatch, cpuCompileCount, cpuCacheHits}
+
+def gMslPipelines: StrMap Ptr = strMapNew()
+def gMslCompileCount: Cell Int = cellNew(0)
+def gMslCacheHits: Cell Int = cellNew(0)
+def gTraceCount: Cell Int = cellNew(0)
+
+pub def metalCompileCount(): Int = cellGet(gMslCompileCount)
+pub def metalCacheHits(): Int = cellGet(gMslCacheHits)
+pub def totalCompileCount(): Int = cellGet(gMslCompileCount) + cpuCompileCount()
+pub def totalCacheHits(): Int = cellGet(gMslCacheHits) + cpuCacheHits()
+pub def totalTraceCount(): Int = cellGet(gTraceCount)
+
+pub data CompiledKernel {
+    dev: Device,
+    handle: Ptr,
+    gpuBufs: Vec (Option ForeignPtr),
+    cpuBufs: Vec ForeignPtr,
+    scalarBits: Vec Int,
+    gridX: Int,
+    blockSize: Int,
+    byGroups: Bool,
+}
+
+def getOrCompileMetal(ir: KernelIR): Ptr = match strMapGet(gMslPipelines, ir.signature) {
+    Some(pso) -> {
+        cellSet(gMslCacheHits, cellGet(gMslCacheHits) + 1);
+        pso
+    },
+    None -> {
+        let src = emitMslKernel(ir);
+        let pso = metalCompileKernel(src, "k_main");
+        if (!ptrIsNull(pso)) {
+            strMapInsert(gMslPipelines, ir.signature, pso);
+            cellSet(gMslCompileCount, cellGet(gMslCompileCount) + 1)
+        } else ();
+        pso
+    },
+}
+
+def compileBuilt(dev: Device, b: KBuilder, gridX: Int, blockSize: Int, byGroups: Bool): CompiledKernel = {
+    cellSet(gTraceCount, cellGet(gTraceCount) + 1);
+    let ir = builderFinish(b);
+    let handle = match dev {
+        Metal(_) -> getOrCompileMetal(ir),
+        Cpu -> cpuCompileKernel(ir),
+    };
+    let gpuBufs: Vec (Option ForeignPtr) = vecNew();
+    let cpuBufs: Vec ForeignPtr = vecNew();
+    let n = vecLen(b.capturedBufs);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        match vecGet(b.capturedBufs, cellGet(i)) {
+            Some(rb) -> {
+                vecPush(gpuBufs, rb.gpuOwner);
+                vecPush(cpuBufs, rb.cpuPtr)
+            },
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    CompiledKernel {
+        dev: dev,
+        handle: handle,
+        gpuBufs: gpuBufs,
+        cpuBufs: cpuBufs,
+        scalarBits: b.scalarBits,
+        gridX: gridX,
+        blockSize: blockSize,
+        byGroups: byGroups,
+    }
+}
+
+// Compile once, dispatch N times in a hot loop with ZERO tracing / hashing overhead!
+pub def compileElements(dev: Device, name: String, count: Int, buildFn: () -> Void): CompiledKernel = {
+    let b = builderNew(name, LaunchElements);
+    withActiveBuilder(b, buildFn);
+    compileBuilt(dev, b, count, 256, false)
+}
+
+pub def compileTiled(dev: Device, name: String, nBlocks: Int, blockSize: Int, buildFn: () -> Void): CompiledKernel = {
+    let b = builderNew(name, LaunchBlocks(blockSize));
+    withActiveBuilder(b, buildFn);
+    compileBuilt(dev, b, nBlocks, blockSize, true)
+}
+
+pub def dispatch(k: CompiledKernel): Void = match k.dev {
+    Metal(_) -> metalDispatch(k.handle, k.gpuBufs, k.scalarBits, k.gridX, k.blockSize, k.byGroups),
+    Cpu -> cpuDispatch(k.handle, k.cpuBufs, k.scalarBits, k.gridX, k.blockSize, k.byGroups),
+}
+
+// One-shot convenience wrappers (trace + cache lookup + dispatch)
+pub def launchElements(dev: Device, name: String, count: Int, buildFn: () -> Void): Void =
+    dispatch(compileElements(dev, name, count, buildFn))
+
+pub def launchTiled(dev: Device, name: String, nBlocks: Int, blockSize: Int, buildFn: () -> Void): Void =
+    dispatch(compileTiled(dev, name, nBlocks, blockSize, buildFn))
+
+pub def sync(dev: Device): Void = syncDevice(dev)
