@@ -23,4 +23,4 @@ geisha test
 - **M1 (Done)**: Staged eDSL + Structured SSA IR + Generic ADT `SoA`/`AoS` `StructField` + Multi-Core CPU & Zero-C Metal backends + MPM88 & tiled reduction.
 - **M2 (Done)**: CUDA NVRTC/PTX codegen & dynamic runtime + zero-copy external buffer bridge (`tensor.gsa` interop).
 - **M3 (Done)**: `Morton` Z-order 2D layout, `Bitmasked` 2D sparse SNode (`SparseField2D`), and IR-level source-to-source reverse-mode AD (`compileWithGrad`, verified by central-difference gradcheck & differentiable inverse ballistics on CPU & Metal).
-- **M4 (Next)**: macOS real-time zero-copy `CAMetalLayer` visualizer (`objc.gsa`).
+- **M4 (Done)**: Zero-C GPU/CPU `Canvas`, binary PPM export, native macOS real-time `AppKit`/`CALayer` window (`src/gui.gsa`), and runnable Metal GPU demos (`examples/mpm88/`, `examples/julia/`).

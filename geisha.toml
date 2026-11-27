@@ -11,6 +11,9 @@ os = "macos"
 link_flags = [
     "-framework", "Metal",
     "-framework", "Foundation",
+    "-framework", "AppKit",
+    "-framework", "CoreGraphics",
+    "-framework", "QuartzCore",
     "-lobjc"
 ]
 

@@ -32,6 +32,7 @@ use kernel.sparse.{
     SparseField2D, sparseField2D, sparseClear, sparseActiveBlockCount, sparseGet2,
     useSparse2D, sparseWrite2, sparseRead2, whenBlockActive
 }
+use kernel.gui.{Canvas, canvasNew, useCanvas, packRgb, canvasSetPx, canvasDrawDisk, canvasSavePpm}
 use kernel.run.{
     compileElements, compileWithGrad, launchElements, launchTiled, dispatch, sync, traceToCudaSource,
     totalCompileCount, totalCacheHits, totalTraceCount
@@ -741,6 +742,29 @@ def testDiffPhysicsInverse(dev: Device, tag: String): Void = {
           cellGet(initLoss) > 1.0 && cellGet(finalLoss) < 1.0e-4)
 }
 
+// ============================================================================
+// Test 10 (M4): GPU/CPU Canvas Rendering + Disk Drawing + Binary PPM Export
+// ============================================================================
+
+def testCanvasRender(dev: Device, tag: String): Void = {
+    let c = canvasNew(dev, 32, 32);
+    launchElements(dev, "canvas_draw_test", 1, () -> {
+        let hc = useCanvas(c);
+        canvasDrawDisk(hc, i32(16), i32(16), 3, packRgb(f32(1.0), f32(0.5), f32(0.0)))
+    });
+    sync(dev);
+    let centerPx = fieldGet1I(c.pixels, (31 - 16) * 32 + 16);
+    let r = centerPx & 255;
+    let g = (centerPx >> 8) & 255;
+    let b = (centerPx >> 16) & 255;
+    let ppmPath = "/tmp/kernel_gsa_test_" + tag + ".ppm";
+    let saved = canvasSavePpm(c, ppmPath);
+    let exists = sys.fs.fileExists(ppmPath);
+    let _ = sys.fs.removeFile(ppmPath);
+    check(tag + " M4 Canvas drawDisk + packRgb + binary PPM export",
+          r == 255 && g >= 126 && g <= 128 && b == 0 && saved && exists)
+}
+
 def main(): Void = {
     printLn("=== kernel.gsa M1 + M2 + M3 Test Suite ===");
     testCudaCodegen();
@@ -761,6 +785,7 @@ def main(): Void = {
     testBitmaskedSparse(Cpu, "CPU");
     testAdGradcheck(Cpu, "CPU");
     testDiffPhysicsInverse(Cpu, "CPU");
+    testCanvasRender(Cpu, "CPU");
 
     if (metalAvailable()) {
         printLn("[Apple Metal GPU Backend (Zero-C)]");
@@ -781,7 +806,8 @@ def main(): Void = {
         check("CPU vs Metal MPM88 25-step trajectory parity", approxEq(cpuY, gpuY, 1.0e-4) && approxEq(cpuVy, gpuVy, 1.0e-3));
         testBitmaskedSparse(gpu, "Metal");
         testAdGradcheck(gpu, "Metal");
-        testDiffPhysicsInverse(gpu, "Metal")
+        testDiffPhysicsInverse(gpu, "Metal");
+        testCanvasRender(gpu, "Metal")
     } else {
         printLn("[Metal not available on this host, skipping GPU checks]")
     };

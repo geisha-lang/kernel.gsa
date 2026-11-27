@@ -1,0 +1,6 @@
+name = "julia_demo"
+version = "0.1.0"
+entry = "src/main.gsa"
+
+[deps]
+kernel = { path = "../.." }
