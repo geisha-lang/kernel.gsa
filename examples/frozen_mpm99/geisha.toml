@@ -1,0 +1,6 @@
+name = "frozen_mpm99"
+version = "0.1.0"
+entry = "src/main.gsa"
+
+[deps]
+kernel = { path = "../.." }

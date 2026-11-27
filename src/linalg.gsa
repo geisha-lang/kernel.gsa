@@ -1,7 +1,7 @@
 // Zero-overhead Vec2 & Mat2 eDSL value types (`kernel.linalg`).
 // Supports natural operator overloading including mixed Float * Vec2 and Float * Mat2.
 
-use kernel.edsl.{ExprF, f32, kSqrt}
+use kernel.edsl.{ExprF, f32, kSqrt, kSin, kCos, kAtan2}
 
 pub data Vec2 {
     x: ExprF,
@@ -129,4 +129,46 @@ pub def mat2InvT(a: Mat2): Mat2 = {
         m10: -a.m01 * invDet,
         m11:  a.m00 * invDet,
     }
+}
+
+pub data Svd2 {
+    u: Mat2,
+    s1: ExprF,
+    s2: ExprF,
+    v: Mat2,
+    r: Mat2,   // Polar rotation R = U * V^T
+}
+
+// Exact, iteration-free analytic 2x2 SVD: F = U * diag(s1, s2) * V^T, with polar rotation R = U * V^T.
+pub def mat2Svd(f: Mat2): Svd2 = {
+    let e = 0.5 * (f.m00 + f.m11);
+    let d = 0.5 * (f.m00 - f.m11);
+    let g = 0.5 * (f.m01 + f.m10);
+    let h = 0.5 * (f.m10 - f.m01);
+    let q = kSqrt(e * e + h * h + 1.0e-16);
+    let r0 = kSqrt(d * d + g * g + 1.0e-16);
+    let s1 = q + r0;
+    let s2 = q - r0;
+    let a1 = kAtan2(g, d + 1.0e-12);
+    let a2 = kAtan2(h, e + 1.0e-12);
+    let tu = 0.5 * (a1 + a2);
+    let tv = 0.5 * (a1 - a2);
+    let cu = kCos(tu); let su = kSin(tu);
+    let cv = kCos(tv); let sv = kSin(tv);
+    let cr = kCos(a2); let sr = kSin(a2);
+    Svd2 {
+        u: Mat2 { m00: cu, m01: -su, m10: su, m11: cu },
+        s1: s1,
+        s2: s2,
+        v: Mat2 { m00: cv, m01: -sv, m10: sv, m11: cv },
+        r: Mat2 { m00: cr, m01: -sr, m10: sr, m11: cr },
+    }
+}
+
+pub def mat2FromSvd(u: Mat2, s1: ExprF, s2: ExprF, v: Mat2): Mat2 = {
+    let us = Mat2 {
+        m00: u.m00 * s1, m01: u.m01 * s2,
+        m10: u.m10 * s1, m11: u.m11 * s2,
+    };
+    us * mat2Transpose(v)
 }

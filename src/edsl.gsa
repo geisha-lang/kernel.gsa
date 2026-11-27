@@ -7,7 +7,7 @@
 use kernel.ir.{
     KBuilder, ScalarTy, TyF32, TyI32, TyBool,
     UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
-    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax, OpAtan2,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
     AtomicOp, AtomAdd,
     RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
@@ -167,6 +167,7 @@ pub def kFloor(x: ExprF): ExprF = unF(OpFloor, x)
 pub def kCeil(x: ExprF): ExprF  = unF(OpCeil, x)
 pub def kMinF(a: ExprF, c: ExprF): ExprF = binF(OpMin, a, c)
 pub def kMaxF(a: ExprF, c: ExprF): ExprF = binF(OpMax, a, c)
+pub def kAtan2(y: ExprF, x: ExprF): ExprF = binF(OpAtan2, y, x)
 pub def kMinI(a: ExprI, c: ExprI): ExprI = binI(OpMin, a, c)
 pub def kMaxI(a: ExprI, c: ExprI): ExprI = binI(OpMax, a, c)
 pub def kClampF(x: ExprF, lo: ExprF, hi: ExprF): ExprF = kMinF(kMaxF(x, lo), hi)

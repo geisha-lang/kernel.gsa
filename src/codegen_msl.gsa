@@ -9,7 +9,7 @@ use kernel.ir.{
     KernelIR, LaunchMode, LaunchElements, LaunchBlocks,
     ScalarTy, TyF32, TyI32, TyBool,
     UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
-    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax, OpAtan2,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
     AtomicOp, AtomAdd, AtomMin, AtomMax,
     RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
@@ -66,6 +66,7 @@ def emitMslRVal(sb: StringBuf, rv: RVal): Void = match rv {
         match op {
             OpMin -> { bufPushStr(sb, "min("); bufPushStr(sb, va); bufPushStr(sb, ", "); bufPushStr(sb, vb); bufPushStr(sb, ")") },
             OpMax -> { bufPushStr(sb, "max("); bufPushStr(sb, va); bufPushStr(sb, ", "); bufPushStr(sb, vb); bufPushStr(sb, ")") },
+            OpAtan2 -> { bufPushStr(sb, "atan2("); bufPushStr(sb, va); bufPushStr(sb, ", "); bufPushStr(sb, vb); bufPushStr(sb, ")") },
             _ -> {
                 let sym = match op {
                     OpAdd -> " + ",
