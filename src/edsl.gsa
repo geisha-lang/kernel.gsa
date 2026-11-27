@@ -1,7 +1,7 @@
-// Strongly-typed staged eDSL for Geisha GPU/CPU kernels (`taichi.edsl`).
+// Strongly-typed staged eDSL for Geisha GPU/CPU kernels (`kernel.edsl`).
 // Uses Geisha's multi-parameter Open Concepts for natural `+ - * /` and unary `-`.
 
-use taichi.ir.{
+use kernel.ir.{
     KBuilder, ScalarTy, TyF32, TyI32, TyBool,
     UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax,
@@ -248,7 +248,7 @@ pub def whileLoop(b: KBuilder, condFn: () -> ExprB, bodyFn: () -> Void): Void = 
 }
 
 // ============================================================================
-// Raw Buffer Slot Primitives (used by `taichi.field`)
+// Raw Buffer Slot Primitives (used by `kernel.field`)
 // ============================================================================
 
 pub def bufReadF(b: KBuilder, slot: Int, idx: ExprI): ExprF =

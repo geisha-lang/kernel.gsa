@@ -1,4 +1,4 @@
-// Structured SSA Kernel IR (`taichi.ir`).
+// Structured SSA Kernel IR (`kernel.ir`).
 //
 // Design:
 // - Structured control flow (SIf / SFor / SWhile / SBarrier) -> 1:1 lowering to MSL, CUDA C, C11, WGSL

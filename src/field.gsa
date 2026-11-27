@@ -1,13 +1,13 @@
-// Decoupled SNode Data Layout & Fields (`taichi.field`).
+// Decoupled SNode Data Layout & Fields (`kernel.field`).
 //
-// Core Taichi principle: algorithm code uses logical indices `(i)` or `(i, j)` and logical channel
+// Core principle: algorithm code uses logical indices `(i)` or `(i, j)` and logical channel
 // indices `ch`, while `LayoutKind` (`SoA` vs `AoS`) controls the physical memory stride lowered
 // into Kernel IR. Switching `SoA` <-> `AoS` requires ZERO changes to kernel code.
 
 use std.generic
-use taichi.device.{Device, RawBuf, rawBufNew, rawBufZero, rawBufGetF32, rawBufSetF32, rawBufGetI32, rawBufSetI32}
-use taichi.ir.{KBuilder, TyF32, TyI32, addBufSlot}
-use taichi.edsl.{ExprF, ExprI, i32, bufReadF, bufWriteF, bufAtomicAddF, bufReadI, bufWriteI, bufAtomicAddI}
+use kernel.device.{Device, RawBuf, rawBufNew, rawBufZero, rawBufGetF32, rawBufSetF32, rawBufGetI32, rawBufSetI32}
+use kernel.ir.{KBuilder, TyF32, TyI32, addBufSlot}
+use kernel.edsl.{ExprF, ExprI, i32, bufReadF, bufWriteF, bufAtomicAddF, bufReadI, bufWriteI, bufAtomicAddI}
 
 pub data LayoutKind : Eq {
     SoA,    // Structure of Arrays: channel `ch` is contiguous [ch * count + elemIdx]

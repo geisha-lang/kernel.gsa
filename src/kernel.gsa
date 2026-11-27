@@ -1,4 +1,4 @@
-// Public Facade & Kernel Compilation / Dispatch Engine (`taichi.taichi`).
+// Public Facade & Kernel Compilation / Dispatch Engine (`kernel.kernel`).
 //
 // Provides:
 // - `runElements(dev, name, count, bufs, buildFn)`: trace -> cache -> compile -> dispatch 1D element kernel
@@ -8,11 +8,11 @@
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
-use taichi.device.{Device, Cpu, Metal, RawBuf, syncDevice}
-use taichi.metal.{metalCompileKernel, metalDispatch}
-use taichi.ir.{KernelIR, KBuilder, LaunchMode, LaunchElements, LaunchBlocks, builderNew, builderFinish}
-use taichi.codegen_msl.emitMslKernel
-use taichi.codegen_cpu.{cpuCompileKernel, cpuDispatch, cpuCompileCount, cpuCacheHits}
+use kernel.device.{Device, Cpu, Metal, RawBuf, syncDevice}
+use kernel.metal.{metalCompileKernel, metalDispatch}
+use kernel.ir.{KernelIR, KBuilder, LaunchMode, LaunchElements, LaunchBlocks, builderNew, builderFinish}
+use kernel.codegen_msl.emitMslKernel
+use kernel.codegen_cpu.{cpuCompileKernel, cpuDispatch, cpuCompileCount, cpuCacheHits}
 
 def gMslPipelines: StrMap Ptr = strMapNew()
 def gMslCompileCount: Cell Int = cellNew(0)

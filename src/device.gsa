@@ -1,8 +1,8 @@
-// Compute Device & Unified Memory Buffer (`taichi.device`).
+// Compute Device & Unified Memory Buffer (`kernel.device`).
 
 use std.generic
 use std.option.{Option, Some, None}
-use taichi.metal.{metalAvailable, metalAllocShared, metalSync}
+use kernel.metal.{metalAvailable, metalAllocShared, metalSync}
 
 pub data Device : Eq {
     Cpu,

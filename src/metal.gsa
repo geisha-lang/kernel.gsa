@@ -1,4 +1,4 @@
-// Pure-Geisha Apple Metal compute runtime (`taichi.metal`).
+// Pure-Geisha Apple Metal compute runtime (`kernel.metal`).
 // ZERO lines of C/ObjC on macOS: talks directly to Metal via ARM64 `objc_msgSend`.
 // Features:
 // - Unified Memory (`MTLResourceStorageModeShared = 0`) zero-copy CPU/GPU buffers
@@ -139,14 +139,14 @@ pub def metalCompileKernel(src: String, fnName: String): Ptr = match getMetalCtx
             if (ptrIsNull(lib)) {
                 let errI64 = scopedPtrReadI64Le(errSp, intToI64(0));
                 if (errI64 != intToI64(0)) {
-                    printLn("[taichi.metal] MSL compilation failed for " + fnName)
+                    printLn("[kernel.metal] MSL compilation failed for " + fnName)
                 } else ();
                 ptrNull()
             } else {
                 let fnObj = msg1_p(lib, c_sel("newFunctionWithName:"), nsString(fnName));
                 if (ptrIsNull(fnObj)) {
                     msg0_v(lib, c_sel("release"));
-                    printLn("[taichi.metal] MSL function not found: " + fnName);
+                    printLn("[kernel.metal] MSL function not found: " + fnName);
                     ptrNull()
                 } else {
                     let pso = msg2_pp(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, ptrNull());

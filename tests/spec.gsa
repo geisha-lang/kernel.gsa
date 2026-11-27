@@ -1,4 +1,4 @@
-// Phase 1 MVP Verification Suite for `taichi.gsa`.
+// Phase 1 MVP Verification Suite for `kernel.gsa`.
 // Tests both Native CPU (C11 dynamic lib) and Apple Metal (zero-C runtime MSL):
 // 1. Shape-agnostic & scalar-lifted zero-recompile caching
 // 2. Concurrent float32 atomicAdd scatter-reduce
@@ -8,23 +8,23 @@
 
 use std.str.{intToStr, floatToStr}
 use std.math.abs
-use taichi.device.{Device, Cpu, Metal}
-use taichi.metal.metalAvailable
-use taichi.edsl.{
+use kernel.device.{Device, Cpu, Metal}
+use kernel.metal.metalAvailable
+use kernel.edsl.{
     ExprF, ExprI, f32, i32, paramI32, threadId, blockId, localId,
     ltF, gtF, ltI, geI, eqI, modI, andB, orB, kLog, kFloor, kClampF, kMaxF, i2f, f2i,
     varNewF, varGetF, varSetF, varAddF, varNewI, varGetI, varSetI,
     sharedNewF, sharedReadF, sharedWriteF, barrier,
     ifThen, ifThenElse, forRange, whileLoop
 }
-use taichi.linalg.{Vec2, Mat2, vec2, mat2, mat2Identity, mat2Det, mat2InvT, mat2Transpose, outer2}
-use taichi.field.{
+use kernel.linalg.{Vec2, Mat2, vec2, mat2, mat2Identity, mat2Det, mat2InvT, mat2Transpose, outer2}
+use kernel.field.{
     LayoutKind, SoA, AoS,
     FieldF, field1DF, fieldZeroF, fieldGet1F, fieldSet1F, bindFieldF, read1F, write1F, atomicAdd1F,
     StructFieldF, structField1DF, structField2DF, sfZero, sfGet1, sfSet1, bindStructF,
     sRead1, sWrite1, sRead2, sWrite2, sAtomicAdd2
 }
-use taichi.taichi.{launchElements, launchTiled, sync, bufs1, bufs2, bufs3, totalCompileCount, totalCacheHits}
+use kernel.kernel.{launchElements, launchTiled, sync, bufs1, bufs2, bufs3, totalCompileCount, totalCacheHits}
 
 def gFailed: Cell Int = cellNew(0)
 
@@ -351,9 +351,9 @@ def runMpm88(dev: Device, layout: LayoutKind, nSteps: Int): (Float, Float, Bool)
 
             // Scatter to 3x3 stencil
             forRange(b, i32(b, 0), i32(b, 3), (ii) -> {
-                let wx = taichi.edsl.selectF(eqI(ii, i32(b, 0)), wx0, taichi.edsl.selectF(eqI(ii, i32(b, 1)), wx1, wx2));
+                let wx = kernel.edsl.selectF(eqI(ii, i32(b, 0)), wx0, kernel.edsl.selectF(eqI(ii, i32(b, 1)), wx1, wx2));
                 forRange(b, i32(b, 0), i32(b, 3), (jj) -> {
-                    let wy = taichi.edsl.selectF(eqI(jj, i32(b, 0)), wy0, taichi.edsl.selectF(eqI(jj, i32(b, 1)), wy1, wy2));
+                    let wy = kernel.edsl.selectF(eqI(jj, i32(b, 0)), wy0, kernel.edsl.selectF(eqI(jj, i32(b, 1)), wy1, wy2));
                     let w = wx * wy;
                     let dpos = vec2((i2f(ii) - fx) * dxE, (i2f(jj) - fy) * dxE);
                     let mv = (pMassE * vp + affine * dpos) * w;
@@ -426,9 +426,9 @@ def runMpm88(dev: Device, layout: LayoutKind, nSteps: Int): (Float, Float, Bool)
             let c11 = varNewF(f32(b, 0.0));
 
             forRange(b, i32(b, 0), i32(b, 3), (ii) -> {
-                let wx = taichi.edsl.selectF(eqI(ii, i32(b, 0)), wx0, taichi.edsl.selectF(eqI(ii, i32(b, 1)), wx1, wx2));
+                let wx = kernel.edsl.selectF(eqI(ii, i32(b, 0)), wx0, kernel.edsl.selectF(eqI(ii, i32(b, 1)), wx1, wx2));
                 forRange(b, i32(b, 0), i32(b, 3), (jj) -> {
-                    let wy = taichi.edsl.selectF(eqI(jj, i32(b, 0)), wy0, taichi.edsl.selectF(eqI(jj, i32(b, 1)), wy1, wy2));
+                    let wy = kernel.edsl.selectF(eqI(jj, i32(b, 0)), wy0, kernel.edsl.selectF(eqI(jj, i32(b, 1)), wy1, wy2));
                     let w = wx * wy;
                     let gv = vec2(sRead2(hg, bx + ii, by + jj, 0), sRead2(hg, bx + ii, by + jj, 1));
                     let dpos = vec2(i2f(ii) - fx, i2f(jj) - fy);
@@ -491,7 +491,7 @@ def runMpm88(dev: Device, layout: LayoutKind, nSteps: Int): (Float, Float, Bool)
 // ============================================================================
 
 def main(): Void = {
-    printLn("=== taichi.gsa Phase 1 MVP Test Suite ===");
+    printLn("=== kernel.gsa Phase 1 MVP Test Suite ===");
     printLn("[CPU Backend]");
     testZeroRecompile(Cpu, "CPU");
     testAtomicScatter(Cpu, "CPU");

@@ -1,7 +1,7 @@
-// Native CPU C11 Codegen + Dynamic Library Cache + Parallel Dispatch (`taichi.codegen_cpu`).
+// Native CPU C11 Codegen + Dynamic Library Cache + Parallel Dispatch (`kernel.codegen_cpu`).
 //
 // Lowers structured SSA `KernelIR` to portable C11, compiles once with `clang -O3 -shared -fPIC`
-// into `~/.geisha/cache/taichi/<sha256>.dylib` (or `.so`), loads via `sys.ffi.dlOpen`/`dlSym`,
+// into `~/.geisha/cache/kernel/<sha256>.dylib` (or `.so`), loads via `sys.ffi.dlOpen`/`dlSym`,
 // and dispatches chunks in parallel via Geisha's `parTabulate` thread pool.
 //
 // Supports BOTH:
@@ -20,8 +20,8 @@ use sys.env.getEnv
 use sys.fs.{fileExists, mkdirAll, writeFileAtomic}
 use sys.proc.{command, run, ExitStatus, Exited}
 use sys.ffi.{dlOpen, dlSym}
-use taichi.metal.fpRawI64
-use taichi.ir.{
+use kernel.metal.fpRawI64
+use kernel.ir.{
     KernelIR, LaunchMode, LaunchElements, LaunchBlocks,
     ScalarTy, TyF32, TyI32, TyBool,
     UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
@@ -536,8 +536,8 @@ pub def cpuCompileCount(): Int = cellGet(gCpuCompileCount)
 pub def cpuCacheHits(): Int = cellGet(gCpuCacheHits)
 
 def cacheDir(): String = match getEnv("HOME") {
-    Some(h) -> h + "/.geisha/cache/taichi",
-    None -> "/tmp/geisha_taichi_cache",
+    Some(h) -> h + "/.geisha/cache/kernel",
+    None -> "/tmp/geisha_kernel_cache",
 }
 
 pub def cpuCompileKernel(ir: KernelIR): Ptr = match strMapGet(gCpuHandles, ir.signature) {
@@ -564,13 +564,13 @@ pub def cpuCompileKernel(ir: KernelIR): Ptr = match strMapGet(gCpuHandles, ir.si
                         match run(cmd2) {
                             Ok(out2) -> match out2.status {
                                 Exited(0) -> (),
-                                _ -> printLn("[taichi.cpu] clang compile failed: " + out2.stderr),
+                                _ -> printLn("[kernel.cpu] clang compile failed: " + out2.stderr),
                             },
-                            Err(e) -> printLn("[taichi.cpu] clang spawn failed: " + e),
+                            Err(e) -> printLn("[kernel.cpu] clang spawn failed: " + e),
                         }
                     },
                 },
-                Err(e) -> printLn("[taichi.cpu] clang spawn failed: " + e),
+                Err(e) -> printLn("[kernel.cpu] clang spawn failed: " + e),
             };
             cellSet(gCpuCompileCount, cellGet(gCpuCompileCount) + 1)
         } else {
@@ -578,12 +578,12 @@ pub def cpuCompileKernel(ir: KernelIR): Ptr = match strMapGet(gCpuHandles, ir.si
         };
         match dlOpen(libPath) {
             None -> {
-                printLn("[taichi.cpu] dlOpen failed for " + libPath);
+                printLn("[kernel.cpu] dlOpen failed for " + libPath);
                 ptrNull()
             },
             Some(h) -> match dlSym(h, "k_main") {
                 None -> {
-                    printLn("[taichi.cpu] dlSym(k_main) failed for " + libPath);
+                    printLn("[kernel.cpu] dlSym(k_main) failed for " + libPath);
                     ptrNull()
                 },
                 Some(fp) -> {

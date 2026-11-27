@@ -1,8 +1,8 @@
-// Zero-overhead Vec2 & Mat2 eDSL value types (`taichi.linalg`).
+// Zero-overhead Vec2 & Mat2 eDSL value types (`kernel.linalg`).
 // Expands purely to scalar SSA `ExprF` nodes with Open Concept operator overloading.
 
-use taichi.ir.KBuilder
-use taichi.edsl.{ExprF, f32, kSqrt}
+use kernel.ir.KBuilder
+use kernel.edsl.{ExprF, f32, kSqrt}
 
 pub data Vec2 {
     x: ExprF,
