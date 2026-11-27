@@ -1,0 +1,243 @@
+// NVIDIA CUDA C Codegen for NVRTC (`kernel.codegen_cuda`).
+// Lowers structured SSA `KernelIR` directly into CUDA C compiled to PTX at runtime via `libnvrtc.so`.
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecLen, vecGet}
+use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
+use std.str.intToStr
+use kernel.ir.{
+    KernelIR, LaunchMode, LaunchElements, LaunchBlocks,
+    ScalarTy, TyF32, TyI32, TyBool,
+    UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
+    AtomicOp, AtomAdd, AtomMin, AtomMax,
+    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
+    RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf, RvLoadShared,
+    Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier
+}
+
+def cudaTy(ty: ScalarTy): String = match ty {
+    TyF32 -> "float",
+    TyI32 -> "int",
+    TyBool -> "bool",
+}
+
+def pushIndent(sb: StringBuf, depth: Int): Void = {
+    let i = cellNew(0);
+    while (cellGet(i) < depth) {
+        bufPushStr(sb, "  ");
+        cellSet(i, cellGet(i) + 1)
+    }
+}
+
+def emitCudaRVal(sb: StringBuf, rv: RVal): Void = match rv {
+    RvScalarF32(s) -> { bufPushStr(sb, "__uint_as_float(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
+    RvScalarI32(s) -> { bufPushStr(sb, "(int)(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
+    RvLitI32(v) -> bufPushStr(sb, intToStr(v)),
+    RvLitBool(v) -> bufPushStr(sb, if (v) "true" else "false"),
+    RvThreadId -> bufPushStr(sb, "gs_tid"),
+    RvBlockId -> bufPushStr(sb, "gs_bid"),
+    RvLocalId -> bufPushStr(sb, "gs_lid"),
+    RvGridDim -> bufPushStr(sb, "grid_x"),
+    RvBlockDim -> bufPushStr(sb, "block_size"),
+    RvUnary(op, a) -> {
+        let va = "v" + intToStr(a);
+        match op {
+            OpNeg -> { bufPushStr(sb, "(-"); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpAbs -> { bufPushStr(sb, "fabsf("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpSqrt -> { bufPushStr(sb, "sqrtf("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpRsqrt -> { bufPushStr(sb, "rsqrtf("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpExp -> { bufPushStr(sb, "expf("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpLog -> { bufPushStr(sb, "logf("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpSin -> { bufPushStr(sb, "sinf("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpCos -> { bufPushStr(sb, "cosf("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpTanh -> { bufPushStr(sb, "tanhf("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpFloor -> { bufPushStr(sb, "floorf("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpCeil -> { bufPushStr(sb, "ceilf("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpI2F -> { bufPushStr(sb, "(float)("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpF2I -> { bufPushStr(sb, "(int)("); bufPushStr(sb, va); bufPushStr(sb, ")") },
+            OpNot -> { bufPushStr(sb, "(!"); bufPushStr(sb, va); bufPushStr(sb, ")") },
+        }
+    },
+    RvBinary(op, a, b) -> {
+        let va = "v" + intToStr(a);
+        let vb = "v" + intToStr(b);
+        match op {
+            OpMin -> { bufPushStr(sb, "(("); bufPushStr(sb, va); bufPushStr(sb, " < "); bufPushStr(sb, vb); bufPushStr(sb, ") ? "); bufPushStr(sb, va); bufPushStr(sb, " : "); bufPushStr(sb, vb); bufPushStr(sb, ")") },
+            OpMax -> { bufPushStr(sb, "(("); bufPushStr(sb, va); bufPushStr(sb, " > "); bufPushStr(sb, vb); bufPushStr(sb, ") ? "); bufPushStr(sb, va); bufPushStr(sb, " : "); bufPushStr(sb, vb); bufPushStr(sb, ")") },
+            _ -> {
+                let sym = match op {
+                    OpAdd -> " + ",
+                    OpSub -> " - ",
+                    OpMul -> " * ",
+                    OpDiv -> " / ",
+                    OpMod -> " % ",
+                    OpLt -> " < ",
+                    OpLe -> " <= ",
+                    OpGt -> " > ",
+                    OpGe -> " >= ",
+                    OpEq -> " == ",
+                    OpNe -> " != ",
+                    OpAnd -> " && ",
+                    OpOr -> " || ",
+                    OpBitAnd -> " & ",
+                    OpBitOr -> " | ",
+                    OpBitXor -> " ^ ",
+                    OpShl -> " << ",
+                    OpShr -> " >> ",
+                    _ -> " + ",
+                };
+                bufPushStr(sb, "("); bufPushStr(sb, va); bufPushStr(sb, sym); bufPushStr(sb, vb); bufPushStr(sb, ")")
+            },
+        }
+    },
+    RvSelect(c, t, e) -> {
+        bufPushStr(sb, "(v"); bufPushStr(sb, intToStr(c));
+        bufPushStr(sb, " ? v"); bufPushStr(sb, intToStr(t));
+        bufPushStr(sb, " : v"); bufPushStr(sb, intToStr(e)); bufPushStr(sb, ")")
+    },
+    RvLoadLocal(vid) -> { bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid)) },
+    RvLoadBuf(slot, _, idx) -> {
+        bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
+        bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "]")
+    },
+    RvLoadShared(slot, _, idx) -> {
+        bufPushStr(sb, "sh"); bufPushStr(sb, intToStr(slot));
+        bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "]")
+    },
+}
+
+def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
+    let n = vecLen(stmts);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        match vecGet(stmts, cellGet(i)) {
+            Some(st) -> match st {
+                SLet(id, ty, rv) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, cudaTy(ty)); bufPushStr(sb, " v"); bufPushStr(sb, intToStr(id));
+                    bufPushStr(sb, " = "); emitCudaRVal(sb, rv); bufPushStr(sb, ";\n")
+                },
+                SAlloca(vid, ty, initId) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, cudaTy(ty)); bufPushStr(sb, " l"); bufPushStr(sb, intToStr(vid));
+                    bufPushStr(sb, " = v"); bufPushStr(sb, intToStr(initId)); bufPushStr(sb, ";\n")
+                },
+                SStoreLocal(vid, valId) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid));
+                    bufPushStr(sb, " = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
+                },
+                SStoreBuf(slot, _, idx, valId) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
+                    bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
+                    bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
+                },
+                SStoreShared(slot, _, idx, valId) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "sh"); bufPushStr(sb, intToStr(slot));
+                    bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
+                    bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
+                },
+                SAtomic(_, slot, _, idx, valId) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "atomicAdd(&b"); bufPushStr(sb, intToStr(slot));
+                    bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
+                    bufPushStr(sb, "], v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n")
+                },
+                SIf(c, tb, eb) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "if (v"); bufPushStr(sb, intToStr(c)); bufPushStr(sb, ") {\n");
+                    emitCudaStmts(sb, tb, depth + 1);
+                    if (vecLen(eb) > 0) {
+                        pushIndent(sb, depth);
+                        bufPushStr(sb, "} else {\n");
+                        emitCudaStmts(sb, eb, depth + 1);
+                        pushIndent(sb, depth);
+                        bufPushStr(sb, "}\n")
+                    } else {
+                        pushIndent(sb, depth);
+                        bufPushStr(sb, "}\n")
+                    }
+                },
+                SFor(iv, lo, hi, step, body) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "for (int l"); bufPushStr(sb, intToStr(iv));
+                    bufPushStr(sb, " = v"); bufPushStr(sb, intToStr(lo));
+                    bufPushStr(sb, "; l"); bufPushStr(sb, intToStr(iv));
+                    bufPushStr(sb, " < v"); bufPushStr(sb, intToStr(hi));
+                    bufPushStr(sb, "; l"); bufPushStr(sb, intToStr(iv));
+                    bufPushStr(sb, " += v"); bufPushStr(sb, intToStr(step));
+                    bufPushStr(sb, ") {\n");
+                    emitCudaStmts(sb, body, depth + 1);
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "}\n")
+                },
+                SWhile(cs, cv, body) -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "while (true) {\n");
+                    emitCudaStmts(sb, cs, depth + 1);
+                    pushIndent(sb, depth + 1);
+                    bufPushStr(sb, "if (!v"); bufPushStr(sb, intToStr(cv)); bufPushStr(sb, ") break;\n");
+                    emitCudaStmts(sb, body, depth + 1);
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "}\n")
+                },
+                SBarrier -> {
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "__syncthreads();\n")
+                },
+            },
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    }
+}
+
+pub def emitCudaKernel(ir: KernelIR): String = {
+    let sb = bufNew();
+    bufPushStr(sb, "extern \"C\" __global__ void k_main(\n");
+    let nb = vecLen(ir.bufTys);
+    let i = cellNew(0);
+    while (cellGet(i) < nb) {
+        let idx = cellGet(i);
+        let bty = match vecGet(ir.bufTys, idx) {
+            Some(t) -> cudaTy(t),
+            None -> "float",
+        };
+        bufPushStr(sb, "  "); bufPushStr(sb, bty);
+        bufPushStr(sb, "* b"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, ",\n");
+        cellSet(i, idx + 1)
+    };
+    bufPushStr(sb, "  const unsigned int* sc,\n");
+    bufPushStr(sb, "  int grid_x,\n");
+    bufPushStr(sb, "  int block_size) {\n");
+    bufPushStr(sb, "  int gs_bid = (int)blockIdx.x;\n");
+    bufPushStr(sb, "  int gs_lid = (int)threadIdx.x;\n");
+    bufPushStr(sb, "  int gs_tid = gs_bid * (int)blockDim.x + gs_lid;\n");
+
+    match ir.launchMode {
+        LaunchElements -> bufPushStr(sb, "  if (gs_tid >= grid_x) return;\n"),
+        LaunchBlocks(_) -> bufPushStr(sb, "  if (gs_bid >= grid_x) return;\n"),
+    };
+
+    let ns = vecLen(ir.sharedDecls);
+    let j = cellNew(0);
+    while (cellGet(j) < ns) {
+        match vecGet(ir.sharedDecls, cellGet(j)) {
+            Some(d) -> {
+                bufPushStr(sb, "  __shared__ "); bufPushStr(sb, cudaTy(d.ty));
+                bufPushStr(sb, " sh"); bufPushStr(sb, intToStr(d.sharedId));
+                bufPushStr(sb, "["); bufPushStr(sb, intToStr(d.len)); bufPushStr(sb, "];\n")
+            },
+            None -> (),
+        };
+        cellSet(j, cellGet(j) + 1)
+    };
+
+    emitCudaStmts(sb, ir.body, 1);
+    bufPushStr(sb, "}\n");
+    bufToString(sb)
+}

@@ -1,8 +1,9 @@
-// Compute Device, Unified Memory Buffer & Lossless 32-bit Scalar Packing (`kernel.device`).
+// Compute Device, Unified Memory Buffer, External Zero-Copy Bridge & Lossless 32-bit Packing (`kernel.device`).
 
 use std.generic
 use std.option.{Option, Some, None}
 use kernel.metal.{metalAvailable, metalAllocShared, metalSync}
+use kernel.cuda.{cudaAvailable, cudaSync}
 
 extern noalloc "gc_foreign_ptr_get" def c_fp_raw_i64(fp: ForeignPtr): Int64
 
@@ -18,18 +19,27 @@ pub def f32ToBits(v: Float): Int =
 pub data Device : Eq {
     Cpu,
     Metal(Int),
+    Cuda(Int),
 }
 
 pub def isMetal(dev: Device): Bool = match dev {
     Metal(_) -> true,
-    Cpu -> false,
+    _ -> false,
+}
+
+pub def isCuda(dev: Device): Bool = match dev {
+    Cuda(_) -> true,
+    _ -> false,
 }
 
 pub def autoDevice(): Device =
-    if (metalAvailable()) Metal(0) else Cpu
+    if (metalAvailable()) Metal(0)
+    else if (cudaAvailable()) Cuda(0)
+    else Cpu
 
 pub def syncDevice(dev: Device): Void = match dev {
     Metal(_) -> metalSync(),
+    Cuda(_) -> cudaSync(),
     Cpu -> (),
 }
 
@@ -46,12 +56,20 @@ pub def rawBufNew(dev: Device, len: Int): RawBuf = {
     let nbytes = intToI64(n) * intToI64(4);
     let (cpuFp, gpuOpt) = match dev {
         Metal(_) -> metalAllocShared(nbytes),
+        Cuda(_) -> (foreignPtrAlloc(nbytes), None),
         Cpu -> (foreignPtrAlloc(nbytes), None),
     };
     let buf = RawBuf { dev: dev, len: n, cpuPtr: cpuFp, gpuOwner: gpuOpt };
     rawBufZero(buf);
     buf
 }
+
+// Zero-copy external buffer view (bridges `tensor.gsa` Tensor buffers into `kernel.gsa` Fields with 0 copies!)
+pub def rawBufFromExternal(dev: Device, len: Int, cpuPtr: ForeignPtr, gpuOwner: Option ForeignPtr): RawBuf =
+    RawBuf { dev: dev, len: len, cpuPtr: cpuPtr, gpuOwner: gpuOwner }
+
+pub def rawBufExport(buf: RawBuf): (Device, Int, ForeignPtr, Option ForeignPtr) =
+    (buf.dev, buf.len, buf.cpuPtr, buf.gpuOwner)
 
 pub def rawBufZero(buf: RawBuf): Void = {
     syncDevice(buf.dev);

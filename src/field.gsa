@@ -3,20 +3,53 @@
 // Plain ADTs as structured GPU/CPU fields via Geisha's zero-keyword Generic deriving:
 //   data Particle : FieldElem { x: Vec2, v: Vec2, c: Mat2, f: Mat2 }
 //
-// Inside kernels, `useField(particles)` automatically captures the backing `RawBuf` (zero slot
-// mismatches!) and `read1(hp, i)` / `write1(hp, i, p)` / `atomicAdd2(hg, x, y, cell)` lower
-// directly to `SoA` or `AoS` physical addresses without changing a single line of algorithm code.
+// Supports 3 decoupled physical layouts with ZERO changes to kernel code:
+// - `SoA`    : Structure of Arrays (channel-contiguous)
+// - `AoS`    : Array of Structures (element-interleaved)
+// - `Morton` : 2D Z-order space-filling curve (cache-friendly 2D stencil locality)
 
 use std.generic
-use kernel.device.{Device, RawBuf, rawBufNew, rawBufZero, rawBufGetF32, rawBufSetF32, rawBufGetI32, rawBufSetI32}
+use std.option.Option
+use kernel.device.{
+    Device, RawBuf, rawBufNew, rawBufFromExternal, rawBufZero,
+    rawBufGetF32, rawBufSetF32, rawBufGetI32, rawBufSetI32
+}
 use kernel.ir.{TyF32, TyI32, activeBuilder, captureBufSlot}
-use kernel.edsl.{ExprF, ExprI, i32, bufReadF, bufWriteF, bufAtomicAddF, bufReadI, bufWriteI, bufAtomicAddI}
+use kernel.edsl.{
+    ExprF, ExprI, i32, bitAnd, bitOr, shlI,
+    bufReadF, bufWriteF, bufAtomicAddF, bufReadI, bufWriteI, bufAtomicAddI
+}
 use kernel.linalg.{Vec2, Mat2, vec2, mat2}
 
 pub data LayoutKind : Eq {
     SoA,    // Structure of Arrays: channel `ch` is contiguous [ch * count + elemIdx]
     AoS,    // Array of Structures: element `elemIdx` channels are interleaved [elemIdx * numCh + ch]
+    Morton, // 2D Z-order curve: [morton2D(x, y) * numCh + ch] for 2D grids
 }
+
+// ============================================================================
+// 2D Morton (Z-order) Bit-Interleaving (Host & Kernel eDSL)
+// ============================================================================
+
+def part1By1Host(n0: Int): Int = {
+    let n1 = (n0 | (n0 << 8)) & 0x00FF00FF;
+    let n2 = (n1 | (n1 << 4)) & 0x0F0F0F0F;
+    let n3 = (n2 | (n2 << 2)) & 0x33333333;
+    (n3 | (n3 << 1)) & 0x55555555
+}
+
+pub def morton2DHost(x: Int, y: Int): Int =
+    part1By1Host(x) | (part1By1Host(y) << 1)
+
+def part1By1Edsl(n0: ExprI): ExprI = {
+    let n1 = bitAnd(bitOr(n0, shlI(n0, i32(8))), i32(0x00FF00FF));
+    let n2 = bitAnd(bitOr(n1, shlI(n1, i32(4))), i32(0x0F0F0F0F));
+    let n3 = bitAnd(bitOr(n2, shlI(n2, i32(2))), i32(0x33333333));
+    bitAnd(bitOr(n3, shlI(n3, i32(1))), i32(0x55555555))
+}
+
+pub def morton2DEdsl(x: ExprI, y: ExprI): ExprI =
+    bitOr(part1By1Edsl(x), shlI(part1By1Edsl(y), i32(1)))
 
 // ============================================================================
 // Generic `FieldElem` Concept (eliminates magic channel indices!)
@@ -96,7 +129,7 @@ pub instance (FieldElem a, FieldElem b) => FieldElem (Prod a b) {
 }
 
 // ============================================================================
-// Scalar 1D / 2D Dense Fields
+// Scalar 1D / 2D Dense Fields + Zero-Copy External Views (for `tensor.gsa`)
 // ============================================================================
 
 pub data FieldF {
@@ -110,6 +143,12 @@ pub def field1DF(dev: Device, n: Int): FieldF =
 
 pub def field2DF(dev: Device, nx: Int, ny: Int): FieldF =
     FieldF { buf: rawBufNew(dev, nx * ny), dim0: nx, dim1: ny }
+
+pub def field1DFFromExternal(dev: Device, n: Int, cpuPtr: ForeignPtr, gpuOwner: Option ForeignPtr): FieldF =
+    FieldF { buf: rawBufFromExternal(dev, n, cpuPtr, gpuOwner), dim0: n, dim1: 1 }
+
+pub def field2DFFromExternal(dev: Device, nx: Int, ny: Int, cpuPtr: ForeignPtr, gpuOwner: Option ForeignPtr): FieldF =
+    FieldF { buf: rawBufFromExternal(dev, nx * ny, cpuPtr, gpuOwner), dim0: nx, dim1: ny }
 
 pub def fieldZeroF(f: FieldF): Void = rawBufZero(f.buf)
 pub def fieldGet1F(f: FieldF, i: Int): Float = rawBufGetF32(f.buf, i)
@@ -131,7 +170,7 @@ pub def fieldGet1I(f: FieldI, i: Int): Int = rawBufGetI32(f.buf, i)
 pub def fieldSet1I(f: FieldI, i: Int, v: Int): Void = rawBufSetI32(f.buf, i, v)
 
 // ============================================================================
-// Multi-Channel StructField (AoS <-> SoA SNode Layout Decoupling)
+// Multi-Channel StructField (`SoA` <-> `AoS` <-> `Morton` SNode Decoupling)
 // ============================================================================
 
 pub data StructField a {
@@ -148,23 +187,30 @@ pub def structField1D(dev: Device, layout: LayoutKind, n: Int, numCh: Int): Stru
 pub def structField2D(dev: Device, layout: LayoutKind, nx: Int, ny: Int, numCh: Int): StructField a =
     StructField { buf: rawBufNew(dev, nx * ny * numCh), layout: layout, dim0: nx, dim1: ny, numCh: numCh }
 
-def hostLinearIdx(sf: StructField a, elemIdx: Int, ch: Int): Int = match sf.layout {
+def hostIdx1(sf: StructField a, elemIdx: Int, ch: Int): Int = match sf.layout {
     SoA -> ch * (sf.dim0 * sf.dim1) + elemIdx,
     AoS -> elemIdx * sf.numCh + ch,
+    Morton -> elemIdx * sf.numCh + ch,
+}
+
+def hostIdx2(sf: StructField a, x: Int, y: Int, ch: Int): Int = match sf.layout {
+    SoA -> ch * (sf.dim0 * sf.dim1) + (x * sf.dim1 + y),
+    AoS -> (x * sf.dim1 + y) * sf.numCh + ch,
+    Morton -> morton2DHost(x, y) * sf.numCh + ch,
 }
 
 pub def sfZero(sf: StructField a): Void = rawBufZero(sf.buf)
 pub def sfGet1(sf: StructField a, elemIdx: Int, ch: Int): Float =
-    rawBufGetF32(sf.buf, hostLinearIdx(sf, elemIdx, ch))
+    rawBufGetF32(sf.buf, hostIdx1(sf, elemIdx, ch))
 pub def sfSet1(sf: StructField a, elemIdx: Int, ch: Int, v: Float): Void =
-    rawBufSetF32(sf.buf, hostLinearIdx(sf, elemIdx, ch), v)
+    rawBufSetF32(sf.buf, hostIdx1(sf, elemIdx, ch), v)
 pub def sfGet2(sf: StructField a, x: Int, y: Int, ch: Int): Float =
-    rawBufGetF32(sf.buf, hostLinearIdx(sf, x * sf.dim1 + y, ch))
+    rawBufGetF32(sf.buf, hostIdx2(sf, x, y, ch))
 pub def sfSet2(sf: StructField a, x: Int, y: Int, ch: Int, v: Float): Void =
-    rawBufSetF32(sf.buf, hostLinearIdx(sf, x * sf.dim1 + y, ch), v)
+    rawBufSetF32(sf.buf, hostIdx2(sf, x, y, ch), v)
 
 // ============================================================================
-// Auto-Capturing Kernel Handles (zero manual `bufs2(...)` plumbing!)
+// Auto-Capturing Kernel Handles (zero manual buffer-list plumbing!)
 // ============================================================================
 
 pub data HandleF { slot: Int, dim1: Int }
@@ -192,7 +238,6 @@ pub def useStruct(sf: StructField a): StructHandle a =
         numCh: sf.numCh,
     }
 
-// Scalar field kernel ops
 pub def read1F(h: HandleF, i: ExprI): ExprF = bufReadF(h.slot, i)
 pub def write1F(h: HandleF, i: ExprI, v: ExprF): Void = bufWriteF(h.slot, i, v)
 pub def atomicAdd1F(h: HandleF, i: ExprI, v: ExprF): Void = bufAtomicAddF(h.slot, i, v)
@@ -205,26 +250,32 @@ pub def read1I(h: HandleI, i: ExprI): ExprI = bufReadI(h.slot, i)
 pub def write1I(h: HandleI, i: ExprI, v: ExprI): Void = bufWriteI(h.slot, i, v)
 pub def atomicAdd1I(h: HandleI, i: ExprI, v: ExprI): Void = bufAtomicAddI(h.slot, i, v)
 
-// Generic ADT StructField kernel ops (zero magic channel indices!)
-def sfIdx(h: StructHandle a, elemIdx: ExprI, ch: Int): ExprI = match h.layout {
+def sfIdx1(h: StructHandle a, elemIdx: ExprI, ch: Int): ExprI = match h.layout {
     SoA -> (ch * h.count) + elemIdx,
     AoS -> elemIdx * h.numCh + ch,
+    Morton -> elemIdx * h.numCh + ch,
+}
+
+def sfIdx2(h: StructHandle a, x: ExprI, y: ExprI, ch: Int): ExprI = match h.layout {
+    SoA -> (ch * h.count) + (x * h.dim1 + y),
+    AoS -> (x * h.dim1 + y) * h.numCh + ch,
+    Morton -> morton2DEdsl(x, y) * h.numCh + ch,
 }
 
 pub def read1(h: StructHandle a, i: ExprI): a =
-    elemRead((ch) -> bufReadF(h.slot, sfIdx(h, i, ch)), cellNew(0))
+    elemRead((ch) -> bufReadF(h.slot, sfIdx1(h, i, ch)), cellNew(0))
 
 pub def write1(h: StructHandle a, i: ExprI, val: a): Void =
-    elemWrite((ch, v) -> bufWriteF(h.slot, sfIdx(h, i, ch), v), cellNew(0), val)
+    elemWrite((ch, v) -> bufWriteF(h.slot, sfIdx1(h, i, ch), v), cellNew(0), val)
 
 pub def atomicAdd1(h: StructHandle a, i: ExprI, val: a): Void =
-    elemWrite((ch, v) -> bufAtomicAddF(h.slot, sfIdx(h, i, ch), v), cellNew(0), val)
+    elemWrite((ch, v) -> bufAtomicAddF(h.slot, sfIdx1(h, i, ch), v), cellNew(0), val)
 
 pub def read2(h: StructHandle a, x: ExprI, y: ExprI): a =
-    read1(h, x * h.dim1 + y)
+    elemRead((ch) -> bufReadF(h.slot, sfIdx2(h, x, y, ch)), cellNew(0))
 
 pub def write2(h: StructHandle a, x: ExprI, y: ExprI, val: a): Void =
-    write1(h, x * h.dim1 + y, val)
+    elemWrite((ch, v) -> bufWriteF(h.slot, sfIdx2(h, x, y, ch), v), cellNew(0), val)
 
 pub def atomicAdd2(h: StructHandle a, x: ExprI, y: ExprI, val: a): Void =
-    atomicAdd1(h, x * h.dim1 + y, val)
+    elemWrite((ch, v) -> bufAtomicAddF(h.slot, sfIdx2(h, x, y, ch), v), cellNew(0), val)

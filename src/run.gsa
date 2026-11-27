@@ -1,16 +1,16 @@
-// Kernel Compilation & Zero-Overhead Dispatch Engine (`kernel.run`).
-//
-// Clean separation between `compile*` (trace + hash + compile once) and `dispatch` (zero-trace,
-// zero-hash hot-loop execution), plus one-shot `launch*` conveniences.
+// Kernel Compilation, Reverse-Mode AD Compilation & Zero-Overhead Dispatch Engine (`kernel.run`).
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
-use kernel.device.{Device, Cpu, Metal, RawBuf, syncDevice}
+use kernel.device.{Device, Cpu, Metal, Cuda, RawBuf, syncDevice}
 use kernel.metal.{metalCompileKernel, metalDispatch}
+use kernel.cuda.cudaCompileKernel
 use kernel.ir.{KernelIR, KBuilder, LaunchMode, LaunchElements, LaunchBlocks, builderNew, builderFinish, withActiveBuilder}
 use kernel.codegen_msl.emitMslKernel
 use kernel.codegen_cpu.{cpuCompileKernel, cpuDispatch, cpuCompileCount, cpuCacheHits}
+use kernel.codegen_cuda.emitCudaKernel
+use kernel.ad.buildBackwardIR
 
 def gMslPipelines: StrMap Ptr = strMapNew()
 def gMslCompileCount: Cell Int = cellNew(0)
@@ -50,19 +50,27 @@ def getOrCompileMetal(ir: KernelIR): Ptr = match strMapGet(gMslPipelines, ir.sig
     },
 }
 
-def compileBuilt(dev: Device, b: KBuilder, gridX: Int, blockSize: Int, byGroups: Bool): CompiledKernel = {
-    cellSet(gTraceCount, cellGet(gTraceCount) + 1);
-    let ir = builderFinish(b);
-    let handle = match dev {
-        Metal(_) -> getOrCompileMetal(ir),
-        Cpu -> cpuCompileKernel(ir),
-    };
+def compileHandleForDevice(dev: Device, ir: KernelIR): Ptr = match dev {
+    Metal(_) -> getOrCompileMetal(ir),
+    Cuda(_) -> cudaCompileKernel(emitCudaKernel(ir), "k_main"),
+    Cpu -> cpuCompileKernel(ir),
+}
+
+def packCompiled(
+    dev: Device,
+    handle: Ptr,
+    bufs: Vec RawBuf,
+    scalarBits: Vec Int,
+    gridX: Int,
+    blockSize: Int,
+    byGroups: Bool
+): CompiledKernel = {
     let gpuBufs: Vec (Option ForeignPtr) = vecNew();
     let cpuBufs: Vec ForeignPtr = vecNew();
-    let n = vecLen(b.capturedBufs);
+    let n = vecLen(bufs);
     let i = cellNew(0);
     while (cellGet(i) < n) {
-        match vecGet(b.capturedBufs, cellGet(i)) {
+        match vecGet(bufs, cellGet(i)) {
             Some(rb) -> {
                 vecPush(gpuBufs, rb.gpuOwner);
                 vecPush(cpuBufs, rb.cpuPtr)
@@ -76,11 +84,18 @@ def compileBuilt(dev: Device, b: KBuilder, gridX: Int, blockSize: Int, byGroups:
         handle: handle,
         gpuBufs: gpuBufs,
         cpuBufs: cpuBufs,
-        scalarBits: b.scalarBits,
+        scalarBits: scalarBits,
         gridX: gridX,
         blockSize: blockSize,
         byGroups: byGroups,
     }
+}
+
+def compileBuilt(dev: Device, b: KBuilder, gridX: Int, blockSize: Int, byGroups: Bool): CompiledKernel = {
+    cellSet(gTraceCount, cellGet(gTraceCount) + 1);
+    let ir = builderFinish(b);
+    let handle = compileHandleForDevice(dev, ir);
+    packCompiled(dev, handle, b.capturedBufs, b.scalarBits, gridX, blockSize, byGroups)
 }
 
 // Compile once, dispatch N times in a hot loop with ZERO tracing / hashing overhead!
@@ -96,12 +111,58 @@ pub def compileTiled(dev: Device, name: String, nBlocks: Int, blockSize: Int, bu
     compileBuilt(dev, b, nBlocks, blockSize, true)
 }
 
+// Compile BOTH a forward kernel AND its IR-level reverse-mode AD backward kernel in one shot!
+// `gradBufs` must correspond 1-to-1 with the buffers captured inside `buildFn`.
+pub def compileWithGrad(
+    dev: Device,
+    name: String,
+    count: Int,
+    gradBufs: Vec RawBuf,
+    buildFn: () -> Void
+): (CompiledKernel, CompiledKernel) = {
+    cellSet(gTraceCount, cellGet(gTraceCount) + 1);
+    let b = builderNew(name, LaunchElements);
+    withActiveBuilder(b, buildFn);
+    let fwdIr = builderFinish(b);
+    let fwdHandle = compileHandleForDevice(dev, fwdIr);
+    let fwdK = packCompiled(dev, fwdHandle, b.capturedBufs, b.scalarBits, count, 256, false);
+
+    let (bwdIr, bwdSc) = buildBackwardIR(b, fwdIr);
+    let bwdHandle = compileHandleForDevice(dev, bwdIr);
+    let allBwdBufs: Vec RawBuf = vecNew();
+    let i = cellNew(0);
+    while (cellGet(i) < vecLen(b.capturedBufs)) {
+        match vecGet(b.capturedBufs, cellGet(i)) {
+            Some(rb) -> vecPush(allBwdBufs, rb),
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    let j = cellNew(0);
+    while (cellGet(j) < vecLen(gradBufs)) {
+        match vecGet(gradBufs, cellGet(j)) {
+            Some(rb) -> vecPush(allBwdBufs, rb),
+            None -> (),
+        };
+        cellSet(j, cellGet(j) + 1)
+    };
+    let bwdK = packCompiled(dev, bwdHandle, allBwdBufs, bwdSc, count, 256, false);
+    (fwdK, bwdK)
+}
+
+// Trace a kernel to inspect generated CUDA C source (useful for debugging & cross-backend tests).
+pub def traceToCudaSource(name: String, mode: LaunchMode, buildFn: () -> Void): String = {
+    let b = builderNew(name, mode);
+    withActiveBuilder(b, buildFn);
+    emitCudaKernel(builderFinish(b))
+}
+
 pub def dispatch(k: CompiledKernel): Void = match k.dev {
     Metal(_) -> metalDispatch(k.handle, k.gpuBufs, k.scalarBits, k.gridX, k.blockSize, k.byGroups),
+    Cuda(_) -> (),
     Cpu -> cpuDispatch(k.handle, k.cpuBufs, k.scalarBits, k.gridX, k.blockSize, k.byGroups),
 }
 
-// One-shot convenience wrappers (trace + cache lookup + dispatch)
 pub def launchElements(dev: Device, name: String, count: Int, buildFn: () -> Void): Void =
     dispatch(compileElements(dev, name, count, buildFn))
 

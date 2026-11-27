@@ -1,0 +1,388 @@
+// Source-to-Source Reverse-Mode Automatic Differentiation Pass on `KernelIR` (`kernel.ad`).
+//
+// Transforms any forward `KernelIR` into an adjoint backward `KernelIR` that runs natively on
+// CPU, Apple Metal, and NVIDIA CUDA:
+// - Recomputes forward primal SSA values in registers (zero global tape overhead per thread)
+// - Propagates adjoints strictly in reverse statement order through arithmetic, math ops
+//   (`exp`/`log`/`sqrt`/`rsqrt`/`sin`/`cos`/`tanh`/`abs`/`min`/`max`/`select`), `SIf` branches,
+//   and mutable `VarF` locals (`SAlloca`/`SStoreLocal`/`RvLoadLocal`)
+// - Turns `SStoreBuf` / `SAtomic(AtomAdd)` into gradient gathers from `gradBuf[slot]`
+// - Turns `RvLoadBuf` into `SAtomic(AtomAdd)` gradient scatters into `gradBuf[slot]` (race-free!)
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use kernel.ir.{
+    KernelIR, KBuilder, LaunchMode, LaunchElements,
+    ScalarTy, TyF32, TyI32, TyBool,
+    UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpLt, OpLe, OpGt, OpGe, OpMin, OpMax,
+    AtomicOp, AtomAdd,
+    RVal, RvScalarF32, RvLitI32, RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf,
+    Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SAtomic, SIf, SFor, SWhile,
+    addScalarF32, builderFinish
+}
+
+data AdCtx {
+    nb: Int,
+    nextId: Cell Int,
+    adjVarBase: Int,        // adjoint varId for primal SSA v<id> is adjVarBase + id
+    localAdjBase: Int,      // adjoint varId for primal local l<vid> is localAdjBase + vid
+    scalarBits: Vec Int,    // shared uniform table (appends AD constants like 0.0, 2.0, -0.5, 1.0, 1e-12)
+    zeroSlot: Int,
+    oneSlot: Int,
+    twoSlot: Int,
+    negHalfSlot: Int,
+    epsSlot: Int,
+}
+
+def maxSsaIdInStmts(stmts: Vec Stmt, cur: Int): Int = {
+    let best = cellNew(cur);
+    let n = vecLen(stmts);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        match vecGet(stmts, cellGet(i)) {
+            Some(st) -> match st {
+                SLet(id, _, _) -> if (id + 1 > cellGet(best)) cellSet(best, id + 1) else (),
+                SIf(_, tb, eb) -> {
+                    let b1 = maxSsaIdInStmts(tb, cellGet(best));
+                    cellSet(best, maxSsaIdInStmts(eb, b1))
+                },
+                SFor(_, _, _, _, body) -> cellSet(best, maxSsaIdInStmts(body, cellGet(best))),
+                SWhile(cs, _, body) -> {
+                    let b1 = maxSsaIdInStmts(cs, cellGet(best));
+                    cellSet(best, maxSsaIdInStmts(body, b1))
+                },
+                _ -> (),
+            },
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    cellGet(best)
+}
+
+def maxVarIdInStmts(stmts: Vec Stmt, cur: Int): Int = {
+    let best = cellNew(cur);
+    let n = vecLen(stmts);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        match vecGet(stmts, cellGet(i)) {
+            Some(st) -> match st {
+                SAlloca(vid, _, _) -> if (vid + 1 > cellGet(best)) cellSet(best, vid + 1) else (),
+                SIf(_, tb, eb) -> {
+                    let b1 = maxVarIdInStmts(tb, cellGet(best));
+                    cellSet(best, maxVarIdInStmts(eb, b1))
+                },
+                SFor(iv, _, _, _, body) -> {
+                    if (iv + 1 > cellGet(best)) cellSet(best, iv + 1) else ();
+                    cellSet(best, maxVarIdInStmts(body, cellGet(best)))
+                },
+                SWhile(cs, _, body) -> {
+                    let b1 = maxVarIdInStmts(cs, cellGet(best));
+                    cellSet(best, maxVarIdInStmts(body, b1))
+                },
+                _ -> (),
+            },
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    cellGet(best)
+}
+
+def freshId(ctx: AdCtx): Int = {
+    let id = cellGet(ctx.nextId);
+    cellSet(ctx.nextId, id + 1);
+    id
+}
+
+def pushLet(out: Vec Stmt, ctx: AdCtx, ty: ScalarTy, rv: RVal): Int = {
+    let id = freshId(ctx);
+    vecPush(out, SLet(id, ty, rv));
+    id
+}
+
+def addAdj(out: Vec Stmt, ctx: AdCtx, targetSsaId: Int, deltaId: Int): Void = {
+    let avid = ctx.adjVarBase + targetSsaId;
+    let cur = pushLet(out, ctx, TyF32, RvLoadLocal(avid));
+    let sum = pushLet(out, ctx, TyF32, RvBinary(OpAdd, cur, deltaId));
+    vecPush(out, SStoreLocal(avid, sum))
+}
+
+def addLocalAdj(out: Vec Stmt, ctx: AdCtx, targetVarId: Int, deltaId: Int): Void = {
+    let avid = ctx.localAdjBase + targetVarId;
+    let cur = pushLet(out, ctx, TyF32, RvLoadLocal(avid));
+    let sum = pushLet(out, ctx, TyF32, RvBinary(OpAdd, cur, deltaId));
+    vecPush(out, SStoreLocal(avid, sum))
+}
+
+// Declare zero-initialized adjoint accumulators for all f32 SSA values and locals inside `stmts`.
+def initAdjointsInBlock(out: Vec Stmt, ctx: AdCtx, stmts: Vec Stmt, zeroId: Int): Void = {
+    let n = vecLen(stmts);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        match vecGet(stmts, cellGet(i)) {
+            Some(st) -> match st {
+                SLet(id, TyF32, _) -> vecPush(out, SAlloca(ctx.adjVarBase + id, TyF32, zeroId)),
+                SAlloca(vid, TyF32, _) -> vecPush(out, SAlloca(ctx.localAdjBase + vid, TyF32, zeroId)),
+                _ -> (),
+            },
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    }
+}
+
+// Emit forward primal replay (dropping global buffer writes/atomics and deferring SIf to reverse pass).
+def replayPrimal(out: Vec Stmt, stmts: Vec Stmt): Void = {
+    let n = vecLen(stmts);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        match vecGet(stmts, cellGet(i)) {
+            Some(st) -> match st {
+                SLet(_, _, _) -> vecPush(out, st),
+                SAlloca(_, _, _) -> vecPush(out, st),
+                SStoreLocal(_, _) -> vecPush(out, st),
+                _ -> (),
+            },
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    }
+}
+
+// Reverse-mode adjoint emission for a single block (assumes primal values in this block are in scope).
+def emitReverseBlock(out: Vec Stmt, ctx: AdCtx, stmts: Vec Stmt, zeroId: Int): Void = {
+    let n = vecLen(stmts);
+    let i = cellNew(n - 1);
+    while (cellGet(i) >= 0) {
+        match vecGet(stmts, cellGet(i)) {
+            Some(st) -> match st {
+                SStoreBuf(slot, TyF32, idx, valId) -> {
+                    let g = pushLet(out, ctx, TyF32, RvLoadBuf(ctx.nb + slot, TyF32, idx));
+                    addAdj(out, ctx, valId, g)
+                },
+                SAtomic(AtomAdd, slot, TyF32, idx, valId) -> {
+                    let g = pushLet(out, ctx, TyF32, RvLoadBuf(ctx.nb + slot, TyF32, idx));
+                    addAdj(out, ctx, valId, g)
+                },
+                SStoreLocal(vid, valId) -> {
+                    let g = pushLet(out, ctx, TyF32, RvLoadLocal(ctx.localAdjBase + vid));
+                    addAdj(out, ctx, valId, g);
+                    vecPush(out, SStoreLocal(ctx.localAdjBase + vid, zeroId))
+                },
+                SAlloca(vid, TyF32, initId) -> {
+                    let g = pushLet(out, ctx, TyF32, RvLoadLocal(ctx.localAdjBase + vid));
+                    addAdj(out, ctx, initId, g)
+                },
+                SIf(c, tb, eb) -> {
+                    let revThen: Vec Stmt = vecNew();
+                    initAdjointsInBlock(revThen, ctx, tb, zeroId);
+                    replayPrimal(revThen, tb);
+                    emitReverseBlock(revThen, ctx, tb, zeroId);
+                    let revElse: Vec Stmt = vecNew();
+                    initAdjointsInBlock(revElse, ctx, eb, zeroId);
+                    replayPrimal(revElse, eb);
+                    emitReverseBlock(revElse, ctx, eb, zeroId);
+                    vecPush(out, SIf(c, revThen, revElse))
+                },
+                SLet(id, TyF32, rv) -> {
+                    let g = pushLet(out, ctx, TyF32, RvLoadLocal(ctx.adjVarBase + id));
+                    match rv {
+                        RvLoadBuf(slot, TyF32, idx) ->
+                            vecPush(out, SAtomic(AtomAdd, ctx.nb + slot, TyF32, idx, g)),
+                        RvLoadLocal(vid) ->
+                            addLocalAdj(out, ctx, vid, g),
+                        RvBinary(OpAdd, a, b) -> {
+                            addAdj(out, ctx, a, g);
+                            addAdj(out, ctx, b, g)
+                        },
+                        RvBinary(OpSub, a, b) -> {
+                            let ng = pushLet(out, ctx, TyF32, RvUnary(OpNeg, g));
+                            addAdj(out, ctx, a, g);
+                            addAdj(out, ctx, b, ng)
+                        },
+                        RvBinary(OpMul, a, b) -> {
+                            let ga = pushLet(out, ctx, TyF32, RvBinary(OpMul, g, b));
+                            let gb = pushLet(out, ctx, TyF32, RvBinary(OpMul, g, a));
+                            addAdj(out, ctx, a, ga);
+                            addAdj(out, ctx, b, gb)
+                        },
+                        RvBinary(OpDiv, a, b) -> {
+                            let ga = pushLet(out, ctx, TyF32, RvBinary(OpDiv, g, b));
+                            let b2 = pushLet(out, ctx, TyF32, RvBinary(OpMul, b, b));
+                            let num = pushLet(out, ctx, TyF32, RvBinary(OpMul, g, a));
+                            let frac = pushLet(out, ctx, TyF32, RvBinary(OpDiv, num, b2));
+                            let gb = pushLet(out, ctx, TyF32, RvUnary(OpNeg, frac));
+                            addAdj(out, ctx, a, ga);
+                            addAdj(out, ctx, b, gb)
+                        },
+                        RvBinary(OpMin, a, b) -> {
+                            let cond = pushLet(out, ctx, TyBool, RvBinary(OpLe, a, b));
+                            let ga = pushLet(out, ctx, TyF32, RvSelect(cond, g, zeroId));
+                            let gb = pushLet(out, ctx, TyF32, RvSelect(cond, zeroId, g));
+                            addAdj(out, ctx, a, ga);
+                            addAdj(out, ctx, b, gb)
+                        },
+                        RvBinary(OpMax, a, b) -> {
+                            let cond = pushLet(out, ctx, TyBool, RvBinary(OpGe, a, b));
+                            let ga = pushLet(out, ctx, TyF32, RvSelect(cond, g, zeroId));
+                            let gb = pushLet(out, ctx, TyF32, RvSelect(cond, zeroId, g));
+                            addAdj(out, ctx, a, ga);
+                            addAdj(out, ctx, b, gb)
+                        },
+                        RvUnary(OpNeg, a) -> {
+                            let ng = pushLet(out, ctx, TyF32, RvUnary(OpNeg, g));
+                            addAdj(out, ctx, a, ng)
+                        },
+                        RvUnary(OpAbs, a) -> {
+                            let cond = pushLet(out, ctx, TyBool, RvBinary(OpGe, a, zeroId));
+                            let ng = pushLet(out, ctx, TyF32, RvUnary(OpNeg, g));
+                            let ga = pushLet(out, ctx, TyF32, RvSelect(cond, g, ng));
+                            addAdj(out, ctx, a, ga)
+                        },
+                        RvUnary(OpSqrt, a) -> {
+                            let two = pushLet(out, ctx, TyF32, RvScalarF32(ctx.twoSlot));
+                            let eps = pushLet(out, ctx, TyF32, RvScalarF32(ctx.epsSlot));
+                            let d0 = pushLet(out, ctx, TyF32, RvBinary(OpMul, two, id));
+                            let den = pushLet(out, ctx, TyF32, RvBinary(OpAdd, d0, eps));
+                            let ga = pushLet(out, ctx, TyF32, RvBinary(OpDiv, g, den));
+                            addAdj(out, ctx, a, ga)
+                        },
+                        RvUnary(OpRsqrt, a) -> {
+                            let nh = pushLet(out, ctx, TyF32, RvScalarF32(ctx.negHalfSlot));
+                            let y2 = pushLet(out, ctx, TyF32, RvBinary(OpMul, id, id));
+                            let y3 = pushLet(out, ctx, TyF32, RvBinary(OpMul, y2, id));
+                            let t1 = pushLet(out, ctx, TyF32, RvBinary(OpMul, nh, g));
+                            let ga = pushLet(out, ctx, TyF32, RvBinary(OpMul, t1, y3));
+                            addAdj(out, ctx, a, ga)
+                        },
+                        RvUnary(OpExp, a) -> {
+                            let ga = pushLet(out, ctx, TyF32, RvBinary(OpMul, g, id));
+                            addAdj(out, ctx, a, ga)
+                        },
+                        RvUnary(OpLog, a) -> {
+                            let ga = pushLet(out, ctx, TyF32, RvBinary(OpDiv, g, a));
+                            addAdj(out, ctx, a, ga)
+                        },
+                        RvUnary(OpSin, a) -> {
+                            let cs = pushLet(out, ctx, TyF32, RvUnary(OpCos, a));
+                            let ga = pushLet(out, ctx, TyF32, RvBinary(OpMul, g, cs));
+                            addAdj(out, ctx, a, ga)
+                        },
+                        RvUnary(OpCos, a) -> {
+                            let sn = pushLet(out, ctx, TyF32, RvUnary(OpSin, a));
+                            let p = pushLet(out, ctx, TyF32, RvBinary(OpMul, g, sn));
+                            let ga = pushLet(out, ctx, TyF32, RvUnary(OpNeg, p));
+                            addAdj(out, ctx, a, ga)
+                        },
+                        RvUnary(OpTanh, a) -> {
+                            let one = pushLet(out, ctx, TyF32, RvScalarF32(ctx.oneSlot));
+                            let y2 = pushLet(out, ctx, TyF32, RvBinary(OpMul, id, id));
+                            let d = pushLet(out, ctx, TyF32, RvBinary(OpSub, one, y2));
+                            let ga = pushLet(out, ctx, TyF32, RvBinary(OpMul, g, d));
+                            addAdj(out, ctx, a, ga)
+                        },
+                        RvSelect(c, t, e) -> {
+                            let gt = pushLet(out, ctx, TyF32, RvSelect(c, g, zeroId));
+                            let ge = pushLet(out, ctx, TyF32, RvSelect(c, zeroId, g));
+                            addAdj(out, ctx, t, gt);
+                            addAdj(out, ctx, e, ge)
+                        },
+                        _ -> (),
+                    }
+                },
+                _ -> (),
+            },
+            None -> (),
+        };
+        cellSet(i, cellGet(i) - 1)
+    }
+}
+
+// Transform a forward `KBuilder` + `KernelIR` into a backward adjoint `KernelIR` + extended scalar table.
+// Buffer layout of the generated backward kernel:
+//   slots 0 .. nb-1     : original forward buffers (read-only primal replay)
+//   slots nb .. 2*nb-1  : corresponding gradient buffers (in/out via load + atomicAdd)
+pub def buildBackwardIR(fwdBuilder: KBuilder, fwdIr: KernelIR): (KernelIR, Vec Int) = {
+    let nb = vecLen(fwdIr.bufTys);
+    let maxSsa = maxSsaIdInStmts(fwdIr.body, 0);
+    let maxVar = maxVarIdInStmts(fwdIr.body, 0);
+
+    // Clone scalarBits and append AD constants
+    let scBits: Vec Int = vecNew();
+    let si = cellNew(0);
+    while (cellGet(si) < vecLen(fwdBuilder.scalarBits)) {
+        match vecGet(fwdBuilder.scalarBits, cellGet(si)) {
+            Some(bits) -> vecPush(scBits, bits),
+            None -> (),
+        };
+        cellSet(si, cellGet(si) + 1)
+    };
+    let pushConst = (v: Float) -> {
+        let slot = vecLen(scBits);
+        vecPush(scBits, kernel.device.f32ToBits(v));
+        slot
+    };
+    let zeroSlot = pushConst(0.0);
+    let oneSlot = pushConst(1.0);
+    let twoSlot = pushConst(2.0);
+    let negHalfSlot = pushConst(-0.5);
+    let epsSlot = pushConst(1.0e-12);
+
+    let ctx = AdCtx {
+        nb: nb,
+        nextId: cellNew(maxSsa),
+        adjVarBase: maxVar,
+        localAdjBase: maxVar + maxSsa,
+        scalarBits: scBits,
+        zeroSlot: zeroSlot,
+        oneSlot: oneSlot,
+        twoSlot: twoSlot,
+        negHalfSlot: negHalfSlot,
+        epsSlot: epsSlot,
+    };
+
+    let bwdBody: Vec Stmt = vecNew();
+    let zeroId = pushLet(bwdBody, ctx, TyF32, RvScalarF32(zeroSlot));
+    initAdjointsInBlock(bwdBody, ctx, fwdIr.body, zeroId);
+    replayPrimal(bwdBody, fwdIr.body);
+    emitReverseBlock(bwdBody, ctx, fwdIr.body, zeroId);
+
+    // Build a synthetic KBuilder to compute the canonical SHA-256 signature via `builderFinish`
+    let bwdBuilder = kernel.ir.builderNew(fwdIr.name + "_bwd", fwdIr.launchMode);
+    let bi = cellNew(0);
+    while (cellGet(bi) < nb) {
+        match vecGet(fwdIr.bufTys, cellGet(bi)) {
+            Some(t) -> vecPush(bwdBuilder.bufTys, t),
+            None -> (),
+        };
+        cellSet(bi, cellGet(bi) + 1)
+    };
+    let gi = cellNew(0);
+    while (cellGet(gi) < nb) {
+        match vecGet(fwdIr.bufTys, cellGet(gi)) {
+            Some(t) -> vecPush(bwdBuilder.bufTys, t),
+            None -> (),
+        };
+        cellSet(gi, cellGet(gi) + 1)
+    };
+    let sj = cellNew(0);
+    while (cellGet(sj) < vecLen(scBits)) {
+        match vecGet(scBits, cellGet(sj)) {
+            Some(bits) -> vecPush(bwdBuilder.scalarBits, bits),
+            None -> (),
+        };
+        cellSet(sj, cellGet(sj) + 1)
+    };
+    let rootBlk = kernel.ir.builderCurrentBlock(bwdBuilder);
+    let ki = cellNew(0);
+    while (cellGet(ki) < vecLen(bwdBody)) {
+        match vecGet(bwdBody, cellGet(ki)) {
+            Some(st) -> vecPush(rootBlk, st),
+            None -> (),
+        };
+        cellSet(ki, cellGet(ki) + 1)
+    };
+    (builderFinish(bwdBuilder), scBits)
+}

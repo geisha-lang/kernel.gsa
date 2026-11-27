@@ -8,26 +8,32 @@
 
 use std.generic
 use std.str.{intToStr, floatToStr}
+use std.vec.{Vec, vecNew, vecPush}
 use std.math.abs
-use kernel.device.{Device, Cpu, Metal}
+use kernel.device.{Device, Cpu, Metal, RawBuf, rawBufNew, rawBufExport, rawBufGetF32, rawBufSetF32}
 use kernel.metal.metalAvailable
+use kernel.ir.{LaunchBlocks}
 use kernel.edsl.{
     ExprF, ExprI, f32, i32, paramI32, threadId, blockId, localId,
-    ltF, gtF, ltI, geI, eqI, modI, andB, selectF, kLog, kFloor, kClampF, kMaxF, i2f, f2i,
+    ltF, gtF, ltI, geI, eqI, modI, andB, selectF, kSin, kExp, kSqrt, kLog, kFloor, kClampF, kMaxF, i2f, f2i,
     varNewF, varGetF, varSetF, varAddF, varNewI, varGetI, varSetI,
     sharedNewF, sharedReadF, sharedWriteF, barrier,
-    ifThen, forRange, whileLoop
+    ifThen, ifThenElse, forRange, whileLoop
 }
 use kernel.linalg.{Vec2, Mat2, vec2, vec2Zero, mat2, mat2Identity, mat2Det, mat2InvT, mat2Transpose, outer2}
 use kernel.field.{
-    LayoutKind, SoA, AoS, FieldElem,
-    FieldF, field1DF, fieldZeroF, fieldGet1F, fieldSet1F, useFieldF, read1F, write1F, atomicAdd1F,
-    FieldI, field1DI, fieldGet1I, useFieldI, write1I,
+    LayoutKind, SoA, AoS, Morton, FieldElem,
+    FieldF, field1DF, field1DFFromExternal, fieldZeroF, fieldGet1F, fieldSet1F, useFieldF, read1F, write1F, atomicAdd1F,
+    FieldI, field1DI, fieldZeroI, fieldGet1I, useFieldI, write1I, atomicAdd1I,
     StructField, structField1D, structField2D, sfGet1, sfSet1, useStruct,
     read1, write1, read2, write2, atomicAdd2
 }
+use kernel.sparse.{
+    SparseField2D, sparseField2D, sparseClear, sparseActiveBlockCount, sparseGet2,
+    useSparse2D, sparseWrite2, sparseRead2, whenBlockActive
+}
 use kernel.run.{
-    compileElements, launchElements, launchTiled, dispatch, sync,
+    compileElements, compileWithGrad, launchElements, launchTiled, dispatch, sync, traceToCudaSource,
     totalCompileCount, totalCacheHits, totalTraceCount
 }
 
@@ -463,35 +469,319 @@ def runMpm88(dev: Device, layout: LayoutKind, nSteps: Int): (Float, Float, Bool,
     (cellGet(sumY) / intToFloat(nParticles), cellGet(sumVy) / intToFloat(nParticles), cellGet(allInBounds), tracesUsed)
 }
 
+// ============================================================================
+// Test 6 (M2): CUDA C Codegen + Zero-Copy External Buffer Bridge (`tensor.gsa`)
+// ============================================================================
+
+def strContains(haystack: String, needle: String): Bool = {
+    let hLen = strLen(haystack);
+    let nLen = strLen(needle);
+    if (nLen == 0) true
+    else if (nLen > hLen) false
+    else {
+        let found = cellNew(false);
+        let i = cellNew(0);
+        while (cellGet(i) <= hLen - nLen && !cellGet(found)) {
+            if (strSlice(haystack, cellGet(i), cellGet(i) + nLen) == needle) cellSet(found, true) else ();
+            cellSet(i, cellGet(i) + 1)
+        };
+        cellGet(found)
+    }
+}
+
+def testCudaCodegen(): Void = {
+    let dummy = field1DF(Cpu, 64);
+    let src = traceToCudaSource("cuda_check", LaunchBlocks(64), () -> {
+        let h = useFieldF(dummy);
+        let sh = sharedNewF(64);
+        let lid = localId();
+        sharedWriteF(sh, lid, read1F(h, threadId()) * 2.5);
+        barrier();
+        atomicAdd1F(h, i32(0), sharedReadF(sh, lid))
+    });
+    let ok = strContains(src, "extern \"C\" __global__ void k_main")
+          && strContains(src, "__shared__ float sh0[64];")
+          && strContains(src, "__syncthreads();")
+          && strContains(src, "atomicAdd(&b0[")
+          && strContains(src, "__uint_as_float(sc[");
+    check("M2 CUDA C codegen (global, __shared__, __syncthreads, atomicAdd, lossless sc)", ok)
+}
+
+def testZeroCopyExternalBridge(dev: Device, tag: String): Void = {
+    let extBuf = rawBufNew(dev, 32);
+    rawBufSetF32(extBuf, 5, 3.0);
+    let (d, len, cpuFp, gpuOpt) = rawBufExport(extBuf);
+    let view = field1DFFromExternal(d, len, cpuFp, gpuOpt);
+
+    launchElements(dev, "ext_scale", 32, () -> {
+        let hv = useFieldF(view);
+        let i = threadId();
+        write1F(hv, i, read1F(hv, i) * 4.0 + 1.0)
+    });
+    sync(dev);
+
+    // Mutation through `view` must be immediately visible in `extBuf` with zero copies!
+    check(tag + " M2 zero-copy external buffer view", approxEq(rawBufGetF32(extBuf, 5), 13.0, 1.0e-5))
+}
+
+// ============================================================================
+// Test 7 (M3a): Bitmasked 2D Sparse SNode (Active Block Tracking & Empty Skipping)
+// ============================================================================
+
+def testBitmaskedSparse(dev: Device, tag: String): Void = {
+    let sf: SparseField2D GridCell = sparseField2D(dev, 8, 8, 8, 3); // 64x64 grid, 64 blocks
+    sparseClear(sf);
+
+    // Scatter 3 points into 3 distinct blocks: (2,2)->blk(0,0), (20,10)->blk(2,1), (58,60)->blk(7,7)
+    launchElements(dev, "sparse_scatter", 3, () -> {
+        let hs = useSparse2D(sf);
+        let tid = threadId();
+        ifThen(eqI(tid, i32(0)), () -> sparseWrite2(hs, i32(2), i32(2), GridCell { mv: vec2(f32(1.0), f32(2.0)), mass: f32(5.0) }));
+        ifThen(eqI(tid, i32(1)), () -> sparseWrite2(hs, i32(20), i32(10), GridCell { mv: vec2(f32(3.0), f32(4.0)), mass: f32(6.0) }));
+        ifThen(eqI(tid, i32(2)), () -> sparseWrite2(hs, i32(58), i32(60), GridCell { mv: vec2(f32(7.0), f32(8.0)), mass: f32(9.0) }))
+    });
+    sync(dev);
+
+    let activeCnt = sparseActiveBlockCount(sf);
+    let execCounter = field1DI(dev, 1);
+    fieldZeroI(execCounter);
+
+    // Visit all 64 blocks, but skip inactive blocks via `whenBlockActive`!
+    launchElements(dev, "sparse_active_pass", 64, () -> {
+        let hs = useSparse2D(sf);
+        let hc = useFieldI(execCounter);
+        let bIdx = threadId();
+        whenBlockActive(hs, bIdx, () -> {
+            atomicAdd1I(hc, i32(0), i32(1))
+        })
+    });
+    sync(dev);
+
+    let executedBlocks = fieldGet1I(execCounter, 0);
+    let valsOk = approxEq(sparseGet2(sf, 2, 2, 2), 5.0, 1.0e-5)
+              && approxEq(sparseGet2(sf, 20, 10, 0), 3.0, 1.0e-5)
+              && approxEq(sparseGet2(sf, 58, 60, 1), 8.0, 1.0e-5)
+              && approxEq(sparseGet2(sf, 33, 33, 2), 0.0, 1.0e-5);
+    check(tag + " M3a Bitmasked sparse active blocks == 3/64 & empty blocks skipped",
+          activeCnt == 3 && executedBlocks == 3 && valsOk)
+}
+
+// ============================================================================
+// Test 8 (M3b): IR Reverse-Mode AD Gradcheck (Non-linear + Branch + Multi-Read Atomic)
+// ============================================================================
+
+def testAdGradcheck(dev: Device, tag: String): Void = {
+    let n = 16;
+    let x = field1DF(dev, n);
+    let y = field1DF(dev, n);
+    let gx = field1DF(dev, n);
+    let gy = field1DF(dev, n);
+
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        fieldSet1F(x, idx, -1.2 + intToFloat(idx) * 0.23);
+        fieldSet1F(gy, idx, 1.0); // dLoss/dy_i = 1 (Loss = sum_i y_i)
+        cellSet(i, idx + 1)
+    };
+    fieldZeroF(gx);
+
+    let gradBufs: Vec RawBuf = vecNew();
+    vecPush(gradBufs, gx.buf);
+    vecPush(gradBufs, gy.buf);
+
+    // Forward kernel with sin, exp, sqrt, division, branch, AND neighbor stencil read (tests atomicAdd grad!)
+    let (kFwd, kBwd) = compileWithGrad(dev, "ad_nonlinear", n, gradBufs, () -> {
+        let hx = useFieldF(x);
+        let hy = useFieldF(y);
+        let tid = threadId();
+        let a = read1F(hx, tid);
+        let nbr = read1F(hx, modI(tid + 1, i32(n)));
+        let res = varNewF(f32(0.0));
+        ifThenElse(gtF(a, f32(0.0)),
+            () -> varSetF(res, kSin(a * 1.5) + kSqrt(a + 1.0) * nbr),
+            () -> varSetF(res, kExp(a * 0.5) / (nbr * nbr + 1.5))
+        );
+        write1F(hy, tid, varGetF(res))
+    });
+
+    dispatch(kFwd);
+    dispatch(kBwd);
+    sync(dev);
+
+    // Finite-difference central gradcheck for every input element x[j]
+    let eps = 1.0e-3;
+    let maxErr = cellNew(0.0);
+    let j = cellNew(0);
+    while (cellGet(j) < n) {
+        let idx = cellGet(j);
+        let orig = fieldGet1F(x, idx);
+        let analytic = fieldGet1F(gx, idx);
+
+        fieldSet1F(x, idx, orig + eps);
+        dispatch(kFwd);
+        sync(dev);
+        let lossPlus = cellNew(0.0);
+        let k1 = cellNew(0);
+        while (cellGet(k1) < n) {
+            cellSet(lossPlus, cellGet(lossPlus) + fieldGet1F(y, cellGet(k1)));
+            cellSet(k1, cellGet(k1) + 1)
+        };
+
+        fieldSet1F(x, idx, orig - eps);
+        dispatch(kFwd);
+        sync(dev);
+        let lossMinus = cellNew(0.0);
+        let k2 = cellNew(0);
+        while (cellGet(k2) < n) {
+            cellSet(lossMinus, cellGet(lossMinus) + fieldGet1F(y, cellGet(k2)));
+            cellSet(k2, cellGet(k2) + 1)
+        };
+
+        fieldSet1F(x, idx, orig);
+        let numeric = (cellGet(lossPlus) - cellGet(lossMinus)) / (2.0 * eps);
+        let err = abs(analytic - numeric);
+        if (err > cellGet(maxErr)) cellSet(maxErr, err) else ();
+        cellSet(j, idx + 1)
+    };
+    check(tag + " M3b IR reverse-mode AD gradcheck (maxErr=" + floatToStr(cellGet(maxErr)) + ")",
+          cellGet(maxErr) < 2.0e-3)
+}
+
+// ============================================================================
+// Test 9 (M3b): Differentiable Physics Inverse Optimization (Projectile Ballistics)
+// ============================================================================
+// Optimize initial velocity `v0` so a damped projectile hits target `(targetX, targetY)`!
+
+def testDiffPhysicsInverse(dev: Device, tag: String): Void = {
+    let dt = 0.08;
+    let drag = 0.15;
+    let grav = 9.8;
+    let targetX = 2.4;
+    let targetY = 1.2;
+
+    // 4-element state buffer: [px, py, vx, vy]
+    let st0 = field1DF(dev, 4);
+    let st1 = field1DF(dev, 4);
+    let gSt0 = field1DF(dev, 4);
+    let gSt1 = field1DF(dev, 4);
+
+    // Initial guess for v0 = (1.0, 2.0), starting at (0.0, 0.0)
+    fieldSet1F(st0, 0, 0.0);
+    fieldSet1F(st0, 1, 0.0);
+    fieldSet1F(st0, 2, 1.0);
+    fieldSet1F(st0, 3, 2.0);
+
+    let gradBufs: Vec RawBuf = vecNew();
+    vecPush(gradBufs, gSt0.buf);
+    vecPush(gradBufs, gSt1.buf);
+
+    // 5-step unrolled damped ballistic trajectory inside a single differentiable kernel!
+    let (kSimFwd, kSimBwd) = compileWithGrad(dev, "diff_ballistics", 1, gradBufs, () -> {
+        let h0 = useFieldF(st0);
+        let h1 = useFieldF(st1);
+        let px = varNewF(read1F(h0, i32(0)));
+        let py = varNewF(read1F(h0, i32(1)));
+        let vx = varNewF(read1F(h0, i32(2)));
+        let vy = varNewF(read1F(h0, i32(3)));
+
+        // Unroll 5 nonlinear quadratic-drag steps
+        let step = cellNew(0);
+        while (cellGet(step) < 5) {
+            let curVx = varGetF(vx);
+            let curVy = varGetF(vy);
+            let speed = kSqrt(curVx * curVx + curVy * curVy + 1.0e-4);
+            let nvx = curVx - drag * speed * curVx * dt;
+            let nvy = curVy - (drag * speed * curVy + grav) * dt;
+            varSetF(vx, nvx);
+            varSetF(vy, nvy);
+            varSetF(px, varGetF(px) + nvx * dt);
+            varSetF(py, varGetF(py) + nvy * dt);
+            cellSet(step, cellGet(step) + 1)
+        };
+
+        write1F(h1, i32(0), varGetF(px));
+        write1F(h1, i32(1), varGetF(py));
+        write1F(h1, i32(2), varGetF(vx));
+        write1F(h1, i32(3), varGetF(vy))
+    });
+
+    let lr = 2.0;
+    let initLoss = cellNew(0.0);
+    let finalLoss = cellNew(0.0);
+    let it = cellNew(0);
+    while (cellGet(it) < 80) {
+        dispatch(kSimFwd);
+        sync(dev);
+        let fx = fieldGet1F(st1, 0);
+        let fy = fieldGet1F(st1, 1);
+        let dx = fx - targetX;
+        let dy = fy - targetY;
+        let loss = 0.5 * (dx * dx + dy * dy);
+        if (cellGet(it) == 0) cellSet(initLoss, loss) else ();
+        cellSet(finalLoss, loss);
+
+        // Seed dLoss/d(st1) = [fx - targetX, fy - targetY, 0, 0]
+        fieldZeroF(gSt0);
+        fieldSet1F(gSt1, 0, dx);
+        fieldSet1F(gSt1, 1, dy);
+        fieldSet1F(gSt1, 2, 0.0);
+        fieldSet1F(gSt1, 3, 0.0);
+
+        dispatch(kSimBwd);
+        sync(dev);
+
+        // Gradient descent on initial velocity (vx0, vy0)
+        fieldSet1F(st0, 2, fieldGet1F(st0, 2) - lr * fieldGet1F(gSt0, 2));
+        fieldSet1F(st0, 3, fieldGet1F(st0, 3) - lr * fieldGet1F(gSt0, 3));
+        cellSet(it, cellGet(it) + 1)
+    };
+
+    check(tag + " M3b diff-physics inverse ballistics (" + floatToStr(cellGet(initLoss)) + " -> " + floatToStr(cellGet(finalLoss)) + ")",
+          cellGet(initLoss) > 1.0 && cellGet(finalLoss) < 1.0e-4)
+}
+
 def main(): Void = {
-    printLn("=== kernel.gsa Phase 1 Test Suite (Refactored API) ===");
+    printLn("=== kernel.gsa M1 + M2 + M3 Test Suite ===");
+    testCudaCodegen();
+
     printLn("[CPU Backend (Multi-Core pthread)]");
     testZeroRecompileAndLosslessInt(Cpu, "CPU");
+    testZeroCopyExternalBridge(Cpu, "CPU");
     testAtomicScatter(Cpu, "CPU");
     let cpuLayoutSum = testLayoutDecoupling(Cpu, "CPU");
     testTiledReduction(Cpu, "CPU");
     let (cpuY, cpuVy, cpuBounds, cpuTraces) = runMpm88(Cpu, SoA, 25);
     let (cpuY_aos, _, _, _) = runMpm88(Cpu, AoS, 25);
+    let (cpuY_morton, _, _, _) = runMpm88(Cpu, Morton, 25);
     check("CPU MPM88 gravity descent & in-bounds (meanY=" + floatToStr(cpuY) + ", meanVy=" + floatToStr(cpuVy) + ")",
           cpuBounds && cpuY < 0.59 && cpuVy < -0.5);
-    check("CPU MPM88 SoA == AoS (plain ADT)", approxEq(cpuY, cpuY_aos, 1.0e-5));
+    check("CPU MPM88 SoA == AoS == Morton Z-order (plain ADT)", approxEq(cpuY, cpuY_aos, 1.0e-5) && approxEq(cpuY, cpuY_morton, 1.0e-5));
     check("CPU MPM88 25-step hot loop traces only 4 kernels (got " + intToStr(cpuTraces) + ")", cpuTraces == 4);
+    testBitmaskedSparse(Cpu, "CPU");
+    testAdGradcheck(Cpu, "CPU");
+    testDiffPhysicsInverse(Cpu, "CPU");
 
     if (metalAvailable()) {
         printLn("[Apple Metal GPU Backend (Zero-C)]");
         let gpu = Metal(0);
         testZeroRecompileAndLosslessInt(gpu, "Metal");
+        testZeroCopyExternalBridge(gpu, "Metal");
         testAtomicScatter(gpu, "Metal");
         let gpuLayoutSum = testLayoutDecoupling(gpu, "Metal");
         check("CPU vs Metal Generic ADT SNode parity", approxEq(cpuLayoutSum, gpuLayoutSum, 1.0e-4));
         testTiledReduction(gpu, "Metal");
         let (gpuY, gpuVy, gpuBounds, gpuTraces) = runMpm88(gpu, SoA, 25);
         let (gpuY_aos, _, _, _) = runMpm88(gpu, AoS, 25);
+        let (gpuY_morton, _, _, _) = runMpm88(gpu, Morton, 25);
         check("Metal MPM88 gravity descent & in-bounds (meanY=" + floatToStr(gpuY) + ", meanVy=" + floatToStr(gpuVy) + ")",
               gpuBounds && gpuY < 0.59 && gpuVy < -0.5);
-        check("Metal MPM88 SoA == AoS (plain ADT)", approxEq(gpuY, gpuY_aos, 1.0e-5));
+        check("Metal MPM88 SoA == AoS == Morton Z-order (plain ADT)", approxEq(gpuY, gpuY_aos, 1.0e-5) && approxEq(gpuY, gpuY_morton, 1.0e-5));
         check("Metal MPM88 25-step hot loop traces only 4 kernels", gpuTraces == 4);
-        check("CPU vs Metal MPM88 25-step trajectory parity", approxEq(cpuY, gpuY, 1.0e-4) && approxEq(cpuVy, gpuVy, 1.0e-3))
+        check("CPU vs Metal MPM88 25-step trajectory parity", approxEq(cpuY, gpuY, 1.0e-4) && approxEq(cpuVy, gpuVy, 1.0e-3));
+        testBitmaskedSparse(gpu, "Metal");
+        testAdGradcheck(gpu, "Metal");
+        testDiffPhysicsInverse(gpu, "Metal")
     } else {
         printLn("[Metal not available on this host, skipping GPU checks]")
     };
