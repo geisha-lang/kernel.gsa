@@ -1,9 +1,9 @@
-// Compute Device, Unified Memory Buffer, External Zero-Copy Bridge & Lossless 32-bit Packing (`kernel.device`).
+// Compute Device, Unified/CUDA Lazy-Sync Buffer, External Zero-Copy Bridge & FP16/BF16 Packing (`kernel.device`).
 
 use std.generic
 use std.option.{Option, Some, None}
 use kernel.metal.{metalAvailable, metalAllocShared, metalSync}
-use kernel.cuda.{cudaAvailable, cudaSync}
+use kernel.cuda.{cudaAvailable, cudaSync, cudaAllocDevice, cudaCopyH2D, cudaCopyD2H}
 
 extern noalloc "gc_foreign_ptr_get" def c_fp_raw_i64(fp: ForeignPtr): Int64
 
@@ -15,6 +15,43 @@ pub def f32ToBits(v: Float): Int =
         scopedPtrWriteF32Le(sp, 0, floatToF32(v));
         scopedPtrReadI32Le(sp, 0)
     })
+
+pub def bitsToF32(bits: Int): Float =
+    withAlloca(4, (sp) -> {
+        scopedPtrWriteI32Le(sp, 0, bits);
+        f32ToFloat(scopedPtrReadF32Le(sp, 0))
+    })
+
+// Portable BF16 <-> Float conversion (round-to-nearest-even truncation of f32 upper 16 bits)
+pub def floatToBf16Bits(v: Float): Int = {
+    let bits = f32ToBits(v);
+    let lsb = (bits >>> 16) & 1;
+    let rounded = bits + 0x7FFF + lsb;
+    (rounded >>> 16) & 0xFFFF
+}
+
+pub def bf16BitsToFloat(h: Int): Float =
+    bitsToF32((h & 0xFFFF) << 16)
+
+// Portable IEEE-754 FP16 <-> Float conversion (handles normal, zero, subnormal)
+pub def floatToF16Bits(v: Float): Int = {
+    let bits = f32ToBits(v);
+    let sign = (bits >>> 16) & 0x8000;
+    let exp = ((bits >>> 23) & 0xFF) - 127 + 15;
+    let mant = bits & 0x7FFFFF;
+    if (exp <= 0) sign
+    else if (exp >= 31) sign | 0x7C00
+    else sign | (exp << 10) | ((mant + 0x1000) >>> 13)
+}
+
+pub def f16BitsToFloat(h: Int): Float = {
+    let sign = (h & 0x8000) << 16;
+    let exp = (h >>> 10) & 0x1F;
+    let mant = h & 0x3FF;
+    if (exp == 0) bitsToF32(sign)
+    else if (exp == 31) bitsToF32(sign | 0x7F800000 | (mant << 13))
+    else bitsToF32(sign | ((exp + 112) << 23) | (mant << 13))
+}
 
 pub data Device : Eq {
     Cpu,
@@ -43,62 +80,144 @@ pub def syncDevice(dev: Device): Void = match dev {
     Cpu -> (),
 }
 
-// Raw typed 32-bit element buffer (Unified Memory on Metal, GC-managed ForeignPtr on CPU).
+// Raw element buffer:
+// - CPU   : GC-managed ForeignPtr
+// - Metal : Unified Memory MTLBuffer (zero-copy CPU/GPU)
+// - CUDA  : Host mirror + lazy-sync CUdeviceptr (auto H2D before launch, auto D2H before host read)
 pub data RawBuf {
     dev: Device,
     len: Int,
+    elemBytes: Int,
     cpuPtr: ForeignPtr,
     gpuOwner: Option ForeignPtr,
+    cudaDevPtr: Int64,
+    hostDirty: Cell Bool,
+    devDirty: Cell Bool,
 }
 
-pub def rawBufNew(dev: Device, len: Int): RawBuf = {
+pub def rawBufNewBytes(dev: Device, len: Int, elemBytes: Int): RawBuf = {
     let n = if (len > 0) len else 1;
-    let nbytes = intToI64(n) * intToI64(4);
-    let (cpuFp, gpuOpt) = match dev {
-        Metal(_) -> metalAllocShared(nbytes),
-        Cuda(_) -> (foreignPtrAlloc(nbytes), None),
-        Cpu -> (foreignPtrAlloc(nbytes), None),
+    let nbytes = intToI64(n) * intToI64(elemBytes);
+    let (cpuFp, gpuOpt, cuPtr) = match dev {
+        Metal(_) -> {
+            let (c, g) = metalAllocShared(nbytes);
+            (c, g, intToI64(0))
+        },
+        Cuda(_) -> (foreignPtrAlloc(nbytes), None, cudaAllocDevice(nbytes)),
+        Cpu -> (foreignPtrAlloc(nbytes), None, intToI64(0)),
     };
-    let buf = RawBuf { dev: dev, len: n, cpuPtr: cpuFp, gpuOwner: gpuOpt };
+    let buf = RawBuf {
+        dev: dev,
+        len: n,
+        elemBytes: elemBytes,
+        cpuPtr: cpuFp,
+        gpuOwner: gpuOpt,
+        cudaDevPtr: cuPtr,
+        hostDirty: cellNew(false),
+        devDirty: cellNew(false),
+    };
     rawBufZero(buf);
     buf
 }
 
-// Zero-copy external buffer view (bridges `tensor.gsa` Tensor buffers into `kernel.gsa` Fields with 0 copies!)
+pub def rawBufNew(dev: Device, len: Int): RawBuf =
+    rawBufNewBytes(dev, len, 4)
+
+pub def rawBufNew16(dev: Device, len: Int): RawBuf =
+    rawBufNewBytes(dev, len, 2)
+
 pub def rawBufFromExternal(dev: Device, len: Int, cpuPtr: ForeignPtr, gpuOwner: Option ForeignPtr): RawBuf =
-    RawBuf { dev: dev, len: len, cpuPtr: cpuPtr, gpuOwner: gpuOwner }
+    RawBuf {
+        dev: dev,
+        len: len,
+        elemBytes: 4,
+        cpuPtr: cpuPtr,
+        gpuOwner: gpuOwner,
+        cudaDevPtr: intToI64(0),
+        hostDirty: cellNew(false),
+        devDirty: cellNew(false),
+    }
 
 pub def rawBufExport(buf: RawBuf): (Device, Int, ForeignPtr, Option ForeignPtr) =
     (buf.dev, buf.len, buf.cpuPtr, buf.gpuOwner)
 
+// Ensure device buffer reflects any pending host writes before CUDA kernel launch.
+pub def rawBufSyncToDevice(buf: RawBuf): Void = match buf.dev {
+    Cuda(_) -> {
+        if (cellGet(buf.hostDirty)) {
+            let nbytes = intToI64(buf.len) * intToI64(buf.elemBytes);
+            cudaCopyH2D(buf.cudaDevPtr, buf.cpuPtr, nbytes);
+            cellSet(buf.hostDirty, false)
+        } else ();
+        cellSet(buf.devDirty, true)
+    },
+    _ -> (),
+}
+
+// Ensure host buffer reflects any pending GPU writes before CPU reads/writes.
+def rawBufSyncToHost(buf: RawBuf): Void = match buf.dev {
+    Metal(_) -> metalSync(),
+    Cuda(_) -> if (cellGet(buf.devDirty)) {
+        cudaSync();
+        let nbytes = intToI64(buf.len) * intToI64(buf.elemBytes);
+        cudaCopyD2H(buf.cpuPtr, buf.cudaDevPtr, nbytes);
+        cellSet(buf.devDirty, false)
+    } else (),
+    Cpu -> (),
+}
+
 pub def rawBufZero(buf: RawBuf): Void = {
-    syncDevice(buf.dev);
+    rawBufSyncToHost(buf);
+    let totalBytes = buf.len * buf.elemBytes;
     withForeignPtr(buf.cpuPtr, (sp) -> {
         let i = cellNew(0);
-        while (cellGet(i) < buf.len) {
-            let idx = cellGet(i);
-            scopedPtrWriteI32Le(sp, idx * 4, 0);
-            cellSet(i, idx + 1)
+        while (cellGet(i) < totalBytes) {
+            scopedPtrSetByte(sp, cellGet(i), 0);
+            cellSet(i, cellGet(i) + 1)
         }
-    })
+    });
+    match buf.dev {
+        Cuda(_) -> cellSet(buf.hostDirty, true),
+        _ -> (),
+    }
 }
 
 pub def rawBufGetF32(buf: RawBuf, idx: Int): Float = {
-    syncDevice(buf.dev);
+    rawBufSyncToHost(buf);
     withForeignPtr(buf.cpuPtr, (sp) -> f32ToFloat(scopedPtrReadF32Le(sp, idx * 4)))
 }
 
 pub def rawBufSetF32(buf: RawBuf, idx: Int, val: Float): Void = {
-    syncDevice(buf.dev);
-    withForeignPtr(buf.cpuPtr, (sp) -> scopedPtrWriteF32Le(sp, idx * 4, floatToF32(val)))
+    rawBufSyncToHost(buf);
+    withForeignPtr(buf.cpuPtr, (sp) -> scopedPtrWriteF32Le(sp, idx * 4, floatToF32(val)));
+    match buf.dev { Cuda(_) -> cellSet(buf.hostDirty, true), _ -> () }
 }
 
 pub def rawBufGetI32(buf: RawBuf, idx: Int): Int = {
-    syncDevice(buf.dev);
+    rawBufSyncToHost(buf);
     withForeignPtr(buf.cpuPtr, (sp) -> scopedPtrReadI32Le(sp, idx * 4))
 }
 
 pub def rawBufSetI32(buf: RawBuf, idx: Int, val: Int): Void = {
-    syncDevice(buf.dev);
-    withForeignPtr(buf.cpuPtr, (sp) -> scopedPtrWriteI32Le(sp, idx * 4, val))
+    rawBufSyncToHost(buf);
+    withForeignPtr(buf.cpuPtr, (sp) -> scopedPtrWriteI32Le(sp, idx * 4, val));
+    match buf.dev { Cuda(_) -> cellSet(buf.hostDirty, true), _ -> () }
+}
+
+pub def rawBufGetU16(buf: RawBuf, idx: Int): Int = {
+    rawBufSyncToHost(buf);
+    withForeignPtr(buf.cpuPtr, (sp) -> {
+        let lo = scopedPtrByteAt(sp, idx * 2) & 255;
+        let hi = scopedPtrByteAt(sp, idx * 2 + 1) & 255;
+        lo | (hi << 8)
+    })
+}
+
+pub def rawBufSetU16(buf: RawBuf, idx: Int, bits16: Int): Void = {
+    rawBufSyncToHost(buf);
+    withForeignPtr(buf.cpuPtr, (sp) -> {
+        scopedPtrSetByte(sp, idx * 2, bits16 & 255);
+        scopedPtrSetByte(sp, idx * 2 + 1, (bits16 >>> 8) & 255)
+    });
+    match buf.dev { Cuda(_) -> cellSet(buf.hostDirty, true), _ -> () }
 }

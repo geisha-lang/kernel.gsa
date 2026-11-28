@@ -1,11 +1,12 @@
 // Kernel Compilation, Reverse-Mode AD Compilation & Zero-Overhead Dispatch Engine (`kernel.run`).
+// Unified across Multi-Core Native CPU, Zero-C Apple Metal, and Zero-`nvcc` NVIDIA CUDA NVRTC!
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
-use kernel.device.{Device, Cpu, Metal, Cuda, RawBuf, syncDevice}
+use kernel.device.{Device, Cpu, Metal, Cuda, RawBuf, syncDevice, rawBufSyncToDevice}
 use kernel.metal.{metalCompileKernel, metalDispatch}
-use kernel.cuda.cudaCompileKernel
+use kernel.cuda.{cudaCompileKernel, cudaDispatch}
 use kernel.ir.{KernelIR, KBuilder, LaunchMode, LaunchElements, LaunchBlocks, builderNew, builderFinish, withActiveBuilder}
 use kernel.codegen_msl.emitMslKernel
 use kernel.codegen_cpu.{cpuCompileKernel, cpuDispatch, cpuCompileCount, cpuCacheHits}
@@ -13,23 +14,32 @@ use kernel.codegen_cuda.emitCudaKernel
 use kernel.ad.buildBackwardIR
 
 def gMslPipelines: StrMap Ptr = strMapNew()
+def gCudaKernels: StrMap Int64 = strMapNew()
 def gMslCompileCount: Cell Int = cellNew(0)
 def gMslCacheHits: Cell Int = cellNew(0)
+def gCudaCompileCount: Cell Int = cellNew(0)
+def gCudaCacheHits: Cell Int = cellNew(0)
 def gTraceCount: Cell Int = cellNew(0)
 
 pub def metalCompileCount(): Int = cellGet(gMslCompileCount)
 pub def metalCacheHits(): Int = cellGet(gMslCacheHits)
-pub def totalCompileCount(): Int = cellGet(gMslCompileCount) + cpuCompileCount()
-pub def totalCacheHits(): Int = cellGet(gMslCacheHits) + cpuCacheHits()
+pub def cudaCompileCount(): Int = cellGet(gCudaCompileCount)
+pub def cudaCacheHits(): Int = cellGet(gCudaCacheHits)
+pub def totalCompileCount(): Int = cellGet(gMslCompileCount) + cellGet(gCudaCompileCount) + cpuCompileCount()
+pub def totalCacheHits(): Int = cellGet(gMslCacheHits) + cellGet(gCudaCacheHits) + cpuCacheHits()
 pub def totalTraceCount(): Int = cellGet(gTraceCount)
 
 pub data CompiledKernel {
     dev: Device,
     handle: Ptr,
+    cudaFn: Int64,
+    rawBufs: Vec RawBuf,
     gpuBufs: Vec (Option ForeignPtr),
     cpuBufs: Vec ForeignPtr,
+    cudaBufs: Vec Int64,
     scalarBits: Vec Int,
     gridX: Int,
+    gridY: Int,
     blockSize: Int,
     byGroups: Bool,
 }
@@ -50,30 +60,50 @@ def getOrCompileMetal(ir: KernelIR): Ptr = match strMapGet(gMslPipelines, ir.sig
     },
 }
 
-def compileHandleForDevice(dev: Device, ir: KernelIR): Ptr = match dev {
-    Metal(_) -> getOrCompileMetal(ir),
-    Cuda(_) -> cudaCompileKernel(emitCudaKernel(ir), "k_main"),
-    Cpu -> cpuCompileKernel(ir),
+def getOrCompileCuda(ir: KernelIR): Int64 = match strMapGet(gCudaKernels, ir.signature) {
+    Some(cuFn) -> {
+        cellSet(gCudaCacheHits, cellGet(gCudaCacheHits) + 1);
+        cuFn
+    },
+    None -> {
+        let src = emitCudaKernel(ir);
+        let cuFn = cudaCompileKernel(src, "k_main");
+        if (cuFn != intToI64(0)) {
+            strMapInsert(gCudaKernels, ir.signature, cuFn);
+            cellSet(gCudaCompileCount, cellGet(gCudaCompileCount) + 1)
+        } else ();
+        cuFn
+    },
+}
+
+def compileHandlesForDevice(dev: Device, ir: KernelIR): (Ptr, Int64) = match dev {
+    Metal(_) -> (getOrCompileMetal(ir), intToI64(0)),
+    Cuda(_) -> (ptrNull(), getOrCompileCuda(ir)),
+    Cpu -> (cpuCompileKernel(ir), intToI64(0)),
 }
 
 def packCompiled(
     dev: Device,
     handle: Ptr,
+    cudaFn: Int64,
     bufs: Vec RawBuf,
     scalarBits: Vec Int,
     gridX: Int,
+    gridY: Int,
     blockSize: Int,
     byGroups: Bool
 ): CompiledKernel = {
     let gpuBufs: Vec (Option ForeignPtr) = vecNew();
     let cpuBufs: Vec ForeignPtr = vecNew();
+    let cudaBufs: Vec Int64 = vecNew();
     let n = vecLen(bufs);
     let i = cellNew(0);
     while (cellGet(i) < n) {
         match vecGet(bufs, cellGet(i)) {
             Some(rb) -> {
                 vecPush(gpuBufs, rb.gpuOwner);
-                vecPush(cpuBufs, rb.cpuPtr)
+                vecPush(cpuBufs, rb.cpuPtr);
+                vecPush(cudaBufs, rb.cudaDevPtr)
             },
             None -> (),
         };
@@ -82,37 +112,45 @@ def packCompiled(
     CompiledKernel {
         dev: dev,
         handle: handle,
+        cudaFn: cudaFn,
+        rawBufs: bufs,
         gpuBufs: gpuBufs,
         cpuBufs: cpuBufs,
+        cudaBufs: cudaBufs,
         scalarBits: scalarBits,
         gridX: gridX,
+        gridY: gridY,
         blockSize: blockSize,
         byGroups: byGroups,
     }
 }
 
-def compileBuilt(dev: Device, b: KBuilder, gridX: Int, blockSize: Int, byGroups: Bool): CompiledKernel = {
+def compileBuilt(dev: Device, b: KBuilder, gridX: Int, gridY: Int, blockSize: Int, byGroups: Bool): CompiledKernel = {
     cellSet(gTraceCount, cellGet(gTraceCount) + 1);
     let ir = builderFinish(b);
-    let handle = compileHandleForDevice(dev, ir);
-    packCompiled(dev, handle, b.capturedBufs, b.scalarBits, gridX, blockSize, byGroups)
+    let (handle, cudaFn) = compileHandlesForDevice(dev, ir);
+    packCompiled(dev, handle, cudaFn, b.capturedBufs, b.scalarBits, gridX, gridY, blockSize, byGroups)
 }
 
-// Compile once, dispatch N times in a hot loop with ZERO tracing / hashing overhead!
 pub def compileElements(dev: Device, name: String, count: Int, buildFn: () -> Void): CompiledKernel = {
     let b = builderNew(name, LaunchElements);
     withActiveBuilder(b, buildFn);
-    compileBuilt(dev, b, count, 256, false)
+    compileBuilt(dev, b, count, 1, 256, false)
 }
 
 pub def compileTiled(dev: Device, name: String, nBlocks: Int, blockSize: Int, buildFn: () -> Void): CompiledKernel = {
     let b = builderNew(name, LaunchBlocks(blockSize));
     withActiveBuilder(b, buildFn);
-    compileBuilt(dev, b, nBlocks, blockSize, true)
+    compileBuilt(dev, b, nBlocks, 1, blockSize, true)
 }
 
-// Compile BOTH a forward kernel AND its IR-level reverse-mode AD backward kernel in one shot!
-// `gradBufs` must correspond 1-to-1 with the buffers captured inside `buildFn`.
+// 2D Tiled Grid Dispatch (`nBlocksX x nBlocksY` threadgroups of `blockSize` threads each).
+pub def compileTiled2D(dev: Device, name: String, nBlocksX: Int, nBlocksY: Int, blockSize: Int, buildFn: () -> Void): CompiledKernel = {
+    let b = builderNew(name, LaunchBlocks(blockSize));
+    withActiveBuilder(b, buildFn);
+    compileBuilt(dev, b, nBlocksX, nBlocksY, blockSize, true)
+}
+
 pub def compileWithGrad(
     dev: Device,
     name: String,
@@ -124,11 +162,11 @@ pub def compileWithGrad(
     let b = builderNew(name, LaunchElements);
     withActiveBuilder(b, buildFn);
     let fwdIr = builderFinish(b);
-    let fwdHandle = compileHandleForDevice(dev, fwdIr);
-    let fwdK = packCompiled(dev, fwdHandle, b.capturedBufs, b.scalarBits, count, 256, false);
+    let (fwdHandle, fwdCu) = compileHandlesForDevice(dev, fwdIr);
+    let fwdK = packCompiled(dev, fwdHandle, fwdCu, b.capturedBufs, b.scalarBits, count, 1, 256, false);
 
     let (bwdIr, bwdSc) = buildBackwardIR(b, fwdIr);
-    let bwdHandle = compileHandleForDevice(dev, bwdIr);
+    let (bwdHandle, bwdCu) = compileHandlesForDevice(dev, bwdIr);
     let allBwdBufs: Vec RawBuf = vecNew();
     let i = cellNew(0);
     while (cellGet(i) < vecLen(b.capturedBufs)) {
@@ -146,11 +184,10 @@ pub def compileWithGrad(
         };
         cellSet(j, cellGet(j) + 1)
     };
-    let bwdK = packCompiled(dev, bwdHandle, allBwdBufs, bwdSc, count, 256, false);
+    let bwdK = packCompiled(dev, bwdHandle, bwdCu, allBwdBufs, bwdSc, count, 1, 256, false);
     (fwdK, bwdK)
 }
 
-// Trace a kernel to inspect generated CUDA C source (useful for debugging & cross-backend tests).
 pub def traceToCudaSource(name: String, mode: LaunchMode, buildFn: () -> Void): String = {
     let b = builderNew(name, mode);
     withActiveBuilder(b, buildFn);
@@ -158,9 +195,20 @@ pub def traceToCudaSource(name: String, mode: LaunchMode, buildFn: () -> Void): 
 }
 
 pub def dispatch(k: CompiledKernel): Void = match k.dev {
-    Metal(_) -> metalDispatch(k.handle, k.gpuBufs, k.scalarBits, k.gridX, k.blockSize, k.byGroups),
-    Cuda(_) -> (),
-    Cpu -> cpuDispatch(k.handle, k.cpuBufs, k.scalarBits, k.gridX, k.blockSize, k.byGroups),
+    Metal(_) -> metalDispatch(k.handle, k.gpuBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups),
+    Cuda(_) -> {
+        let i = cellNew(0);
+        let n = vecLen(k.rawBufs);
+        while (cellGet(i) < n) {
+            match vecGet(k.rawBufs, cellGet(i)) {
+                Some(rb) -> rawBufSyncToDevice(rb),
+                None -> (),
+            };
+            cellSet(i, cellGet(i) + 1)
+        };
+        cudaDispatch(k.cudaFn, k.cudaBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups)
+    },
+    Cpu -> cpuDispatch(k.handle, k.cpuBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups),
 }
 
 pub def launchElements(dev: Device, name: String, count: Int, buildFn: () -> Void): Void =
@@ -168,5 +216,8 @@ pub def launchElements(dev: Device, name: String, count: Int, buildFn: () -> Voi
 
 pub def launchTiled(dev: Device, name: String, nBlocks: Int, blockSize: Int, buildFn: () -> Void): Void =
     dispatch(compileTiled(dev, name, nBlocks, blockSize, buildFn))
+
+pub def launchTiled2D(dev: Device, name: String, nBlocksX: Int, nBlocksY: Int, blockSize: Int, buildFn: () -> Void): Void =
+    dispatch(compileTiled2D(dev, name, nBlocksX, nBlocksY, blockSize, buildFn))
 
 pub def sync(dev: Device): Void = syncDevice(dev)

@@ -10,12 +10,14 @@ use std.generic
 use std.str.{intToStr, floatToStr}
 use std.vec.{Vec, vecNew, vecPush}
 use std.math.abs
-use kernel.device.{Device, Cpu, Metal, RawBuf, rawBufNew, rawBufExport, rawBufGetF32, rawBufSetF32}
+use kernel.device.{Device, Cpu, Metal, Cuda, RawBuf, rawBufNew, rawBufExport, rawBufGetF32, rawBufSetF32}
 use kernel.metal.metalAvailable
+use kernel.cuda.cudaAvailable
 use kernel.ir.{LaunchBlocks}
 use kernel.edsl.{
-    ExprF, ExprI, f32, i32, paramI32, threadId, blockId, localId,
-    ltF, gtF, ltI, geI, eqI, modI, andB, selectF, kSin, kExp, kSqrt, kLog, kFloor, kClampF, kMaxF, i2f, f2i,
+    ExprF, ExprI, f32, i32, paramI32, threadId, blockId, blockIdY, localId, gridDimY,
+    warpReduceSum, warpReduceMax,
+    ltF, gtF, ltI, geI, eqI, modI, andB, selectF, kSin, kExp, kSqrt, kRsqrt, kLog, kFloor, kClampF, kMaxF, i2f, f2i,
     varNewF, varGetF, varSetF, varAddF, varNewI, varGetI, varSetI,
     sharedNewF, sharedReadF, sharedWriteF, barrier,
     ifThen, ifThenElse, forRange, whileLoop
@@ -25,6 +27,8 @@ use kernel.field.{
     LayoutKind, SoA, AoS, Morton, FieldElem,
     FieldF, field1DF, field1DFFromExternal, fieldZeroF, fieldGet1F, fieldSet1F, useFieldF, read1F, write1F, atomicAdd1F,
     FieldI, field1DI, fieldZeroI, fieldGet1I, useFieldI, write1I, atomicAdd1I,
+    FieldF16, field1DF16, fieldGet1F16, fieldSet1F16, useFieldF16, read1F16, write1F16,
+    FieldBF16, field1DBF16, fieldGet1BF16, fieldSet1BF16, useFieldBF16, read1BF16, write1BF16,
     StructField, structField1D, structField2D, sfGet1, sfSet1, useStruct,
     read1, write1, read2, write2, atomicAdd2
 }
@@ -34,7 +38,7 @@ use kernel.sparse.{
 }
 use kernel.gui.{Canvas, canvasNew, useCanvas, packRgb, canvasSetPx, canvasDrawDisk, canvasSavePpm}
 use kernel.run.{
-    compileElements, compileWithGrad, launchElements, launchTiled, dispatch, sync, traceToCudaSource,
+    compileElements, compileWithGrad, launchElements, launchTiled, launchTiled2D, dispatch, sync, traceToCudaSource,
     totalCompileCount, totalCacheHits, totalTraceCount
 }
 
@@ -765,6 +769,92 @@ def testCanvasRender(dev: Device, tag: String): Void = {
           r == 255 && g >= 126 && g <= 128 && b == 0 && saved && exists)
 }
 
+// ============================================================================
+// Test 11 (DL Primitives): Warp Reduce Fused Softmax + 2D Grid + FP16/BF16 RMSNorm
+// ============================================================================
+
+def testDlPrimitives(dev: Device, tag: String): Void = {
+    // 1. Zero-sharedMem 2D-Grid Warp-Reduced Fused Softmax (batch=4 x heads=3 x cols=32)
+    let bx = 4;
+    let by = 3;
+    let cols = 32;
+    let total = bx * by * cols;
+    let x = field1DF(dev, total);
+    let y = field1DF(dev, total);
+    let i = cellNew(0);
+    while (cellGet(i) < total) {
+        let idx = cellGet(i);
+        fieldSet1F(x, idx, intToFloat((idx % 13) - 6) * 0.35);
+        cellSet(i, idx + 1)
+    };
+
+    launchTiled2D(dev, "warp_softmax_2d", bx, by, cols, () -> {
+        let hx = useFieldF(x);
+        let hy = useFieldF(y);
+        let row = blockIdY() * bx + blockId();
+        let off = row * cols + localId();
+        let v = read1F(hx, off);
+        let mx = warpReduceMax(v);
+        let e = kExp(v - mx);
+        let s = warpReduceSum(e);
+        write1F(hy, off, e / s)
+    });
+    sync(dev);
+
+    let smOk = cellNew(true);
+    let r = cellNew(0);
+    while (cellGet(r) < bx * by) {
+        let rowSum = cellNew(0.0);
+        let c = cellNew(0);
+        while (cellGet(c) < cols) {
+            let v = fieldGet1F(y, cellGet(r) * cols + cellGet(c));
+            if (v <= 0.0 || v >= 1.0) cellSet(smOk, false) else ();
+            cellSet(rowSum, cellGet(rowSum) + v);
+            cellSet(c, cellGet(c) + 1)
+        };
+        if (!approxEq(cellGet(rowSum), 1.0, 1.0e-4)) cellSet(smOk, false) else ();
+        cellSet(r, cellGet(r) + 1)
+    };
+    check(tag + " DL: 2D-Grid + warpReduceMax/Sum Fused Softmax (4x3x32)", cellGet(smOk));
+
+    // 2. FP16 & BF16 Storage + Fused Residual + RMSNorm (FP32 internal accumulation)
+    let dim = 32;
+    let a16 = field1DF16(dev, dim);
+    let bBf = field1DBF16(dev, dim);
+    let outBf = field1DBF16(dev, dim);
+    let k = cellNew(0);
+    while (cellGet(k) < dim) {
+        let idx = cellGet(k);
+        fieldSet1F16(a16, idx, 1.0 + intToFloat(idx % 5) * 0.25);
+        fieldSet1BF16(bBf, idx, 0.5);
+        cellSet(k, idx + 1)
+    };
+
+    launchTiled(dev, "fused_bf16_rmsnorm", 1, dim, () -> {
+        let ha = useFieldF16(a16);
+        let hb = useFieldBF16(bBf);
+        let ho = useFieldBF16(outBf);
+        let lid = localId();
+        let sum = read1F16(ha, lid) + read1BF16(hb, lid);
+        let ss = warpReduceSum(sum * sum);
+        let invRms = kRsqrt(ss / intToFloat(dim) + 1.0e-5);
+        write1BF16(ho, lid, sum * invRms)
+    });
+    sync(dev);
+
+    // RMS of output should be ~1.0 (within BF16 quantization tolerance ~1e-2)
+    let outSq = cellNew(0.0);
+    let m = cellNew(0);
+    while (cellGet(m) < dim) {
+        let v = fieldGet1BF16(outBf, cellGet(m));
+        cellSet(outSq, cellGet(outSq) + v * v);
+        cellSet(m, cellGet(m) + 1)
+    };
+    let meanSq = cellGet(outSq) / intToFloat(dim);
+    check(tag + " DL: FP16/BF16 Fused Residual+RMSNorm (meanSq=" + floatToStr(meanSq) + ")",
+          approxEq(meanSq, 1.0, 2.0e-2))
+}
+
 def main(): Void = {
     printLn("=== kernel.gsa M1 + M2 + M3 Test Suite ===");
     testCudaCodegen();
@@ -786,6 +876,7 @@ def main(): Void = {
     testAdGradcheck(Cpu, "CPU");
     testDiffPhysicsInverse(Cpu, "CPU");
     testCanvasRender(Cpu, "CPU");
+    testDlPrimitives(Cpu, "CPU");
 
     if (metalAvailable()) {
         printLn("[Apple Metal GPU Backend (Zero-C)]");
@@ -807,9 +898,33 @@ def main(): Void = {
         testBitmaskedSparse(gpu, "Metal");
         testAdGradcheck(gpu, "Metal");
         testDiffPhysicsInverse(gpu, "Metal");
-        testCanvasRender(gpu, "Metal")
+        testCanvasRender(gpu, "Metal");
+        testDlPrimitives(gpu, "Metal")
     } else {
         printLn("[Metal not available on this host, skipping GPU checks]")
+    };
+
+    if (cudaAvailable()) {
+        printLn("[NVIDIA CUDA GPU Backend (Zero-nvcc NVRTC)]");
+        let cu = Cuda(0);
+        testZeroRecompileAndLosslessInt(cu, "CUDA");
+        testAtomicScatter(cu, "CUDA");
+        let cuLayoutSum = testLayoutDecoupling(cu, "CUDA");
+        check("CPU vs CUDA Generic ADT SNode parity", approxEq(cpuLayoutSum, cuLayoutSum, 1.0e-4));
+        testTiledReduction(cu, "CUDA");
+        let (cuY, cuVy, cuBounds, cuTraces) = runMpm88(cu, SoA, 25);
+        let (cuY_morton, _, _, _) = runMpm88(cu, Morton, 25);
+        check("CUDA MPM88 gravity descent & in-bounds (meanY=" + floatToStr(cuY) + ", meanVy=" + floatToStr(cuVy) + ")",
+              cuBounds && cuY < 0.59 && cuVy < -0.5);
+        check("CUDA MPM88 SoA == Morton Z-order (plain ADT)", approxEq(cuY, cuY_morton, 1.0e-5));
+        check("CUDA MPM88 25-step hot loop traces only 4 kernels", cuTraces == 4);
+        check("CPU vs CUDA MPM88 25-step trajectory parity", approxEq(cpuY, cuY, 1.0e-4) && approxEq(cpuVy, cuVy, 1.0e-3));
+        testBitmaskedSparse(cu, "CUDA");
+        testAdGradcheck(cu, "CUDA");
+        testDiffPhysicsInverse(cu, "CUDA");
+        testDlPrimitives(cu, "CUDA")
+    } else {
+        printLn("[CUDA not available on this host, skipping NVIDIA GPU checks]")
     };
 
     printLn("Stats: traces=" + intToStr(totalTraceCount()) + ", compiles=" + intToStr(totalCompileCount()) + ", cacheHits=" + intToStr(totalCacheHits()));

@@ -5,12 +5,14 @@
 //   let gx  = tid / nGrid;
 
 use kernel.ir.{
-    KBuilder, ScalarTy, TyF32, TyI32, TyBool,
+    KBuilder, ScalarTy, TyF32, TyI32, TyBool, TyF16, TyBF16,
     UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax, OpAtan2,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
     AtomicOp, AtomAdd,
-    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
+    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool,
+    RvThreadId, RvBlockId, RvBlockIdY, RvLocalId, RvGridDim, RvGridDimY, RvBlockDim,
+    RvWarpReduceSum, RvWarpReduceMax,
     RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf, RvLoadShared,
     Stmt, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier,
     activeBuilder, emitLet, emitStmt, allocVarId, addScalarF32, addScalarI32, addSharedDecl,
@@ -50,12 +52,27 @@ pub def boolLit(v: Bool): ExprB = {
     ExprB { id: emitLet(b, TyBool, RvLitBool(v)) }
 }
 
-// Thread / block / grid intrinsics (no `b` argument needed!)
+// Thread / block / grid intrinsics (1D & 2D grid, no `b` argument needed!)
 pub def threadId(): ExprI = { let b = activeBuilder(); ExprI { id: emitLet(b, TyI32, RvThreadId) } }
 pub def blockId(): ExprI  = { let b = activeBuilder(); ExprI { id: emitLet(b, TyI32, RvBlockId) } }
+pub def blockIdY(): ExprI = { let b = activeBuilder(); ExprI { id: emitLet(b, TyI32, RvBlockIdY) } }
 pub def localId(): ExprI  = { let b = activeBuilder(); ExprI { id: emitLet(b, TyI32, RvLocalId) } }
 pub def gridDim(): ExprI  = { let b = activeBuilder(); ExprI { id: emitLet(b, TyI32, RvGridDim) } }
+pub def gridDimY(): ExprI = { let b = activeBuilder(); ExprI { id: emitLet(b, TyI32, RvGridDimY) } }
 pub def blockDim(): ExprI = { let b = activeBuilder(); ExprI { id: emitLet(b, TyI32, RvBlockDim) } }
+
+// Warp / SIMDgroup hardware reductions (32-lane sum / max, broadcast to all lanes in the warp!)
+pub def warpReduceSum(x: ExprF): ExprF = {
+    let b = activeBuilder();
+    cellSet(b.hasBarrier, true);
+    ExprF { id: emitLet(b, TyF32, RvWarpReduceSum(x.id)) }
+}
+
+pub def warpReduceMax(x: ExprF): ExprF = {
+    let b = activeBuilder();
+    cellSet(b.hasBarrier, true);
+    ExprF { id: emitLet(b, TyF32, RvWarpReduceMax(x.id)) }
+}
 
 // ============================================================================
 // Arithmetic Open Concept Instances (including mixed Float/ExprF & Int/ExprI!)
@@ -314,3 +331,16 @@ pub def bufWriteI(slot: Int, idx: ExprI, val: ExprI): Void =
 
 pub def bufAtomicAddI(slot: Int, idx: ExprI, val: ExprI): Void =
     emitStmt(activeBuilder(), SAtomic(AtomAdd, slot, TyI32, idx.id, val.id))
+
+// Half-precision (FP16 / BF16) storage loads & stores (auto-promoted to FP32 `ExprF` in registers!)
+pub def bufReadF16(slot: Int, idx: ExprI): ExprF =
+    ExprF { id: emitLet(activeBuilder(), TyF32, RvLoadBuf(slot, TyF16, idx.id)) }
+
+pub def bufWriteF16(slot: Int, idx: ExprI, val: ExprF): Void =
+    emitStmt(activeBuilder(), SStoreBuf(slot, TyF16, idx.id, val.id))
+
+pub def bufReadBF16(slot: Int, idx: ExprI): ExprF =
+    ExprF { id: emitLet(activeBuilder(), TyF32, RvLoadBuf(slot, TyBF16, idx.id)) }
+
+pub def bufWriteBF16(slot: Int, idx: ExprI, val: ExprF): Void =
+    emitStmt(activeBuilder(), SStoreBuf(slot, TyBF16, idx.id, val.id))

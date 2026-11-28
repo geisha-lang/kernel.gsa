@@ -7,12 +7,14 @@ use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
 use std.str.intToStr
 use kernel.ir.{
     KernelIR, LaunchMode, LaunchElements, LaunchBlocks,
-    ScalarTy, TyF32, TyI32, TyBool,
+    ScalarTy, TyF32, TyI32, TyBool, TyF16, TyBF16,
     UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax, OpAtan2,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
     AtomicOp, AtomAdd, AtomMin, AtomMax,
-    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
+    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool,
+    RvThreadId, RvBlockId, RvBlockIdY, RvLocalId, RvGridDim, RvGridDimY, RvBlockDim,
+    RvWarpReduceSum, RvWarpReduceMax,
     RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf, RvLoadShared,
     Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier
 }
@@ -21,6 +23,8 @@ def cudaTy(ty: ScalarTy): String = match ty {
     TyF32 -> "float",
     TyI32 -> "int",
     TyBool -> "bool",
+    TyF16 -> "unsigned short",
+    TyBF16 -> "unsigned short",
 }
 
 def pushIndent(sb: StringBuf, depth: Int): Void = {
@@ -38,9 +42,13 @@ def emitCudaRVal(sb: StringBuf, rv: RVal): Void = match rv {
     RvLitBool(v) -> bufPushStr(sb, if (v) "true" else "false"),
     RvThreadId -> bufPushStr(sb, "gs_tid"),
     RvBlockId -> bufPushStr(sb, "gs_bid"),
+    RvBlockIdY -> bufPushStr(sb, "gs_bidy"),
     RvLocalId -> bufPushStr(sb, "gs_lid"),
     RvGridDim -> bufPushStr(sb, "grid_x"),
+    RvGridDimY -> bufPushStr(sb, "grid_y"),
     RvBlockDim -> bufPushStr(sb, "block_size"),
+    RvWarpReduceSum(a) -> { bufPushStr(sb, "gs_warp_sum(v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, ")") },
+    RvWarpReduceMax(a) -> { bufPushStr(sb, "gs_warp_max(v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, ")") },
     RvUnary(op, a) -> {
         let va = "v" + intToStr(a);
         match op {
@@ -99,9 +107,19 @@ def emitCudaRVal(sb: StringBuf, rv: RVal): Void = match rv {
         bufPushStr(sb, " : v"); bufPushStr(sb, intToStr(e)); bufPushStr(sb, ")")
     },
     RvLoadLocal(vid) -> { bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid)) },
-    RvLoadBuf(slot, _, idx) -> {
-        bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
-        bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "]")
+    RvLoadBuf(slot, ty, idx) -> match ty {
+        TyF16 -> {
+            bufPushStr(sb, "gs_f16_to_f32(b"); bufPushStr(sb, intToStr(slot));
+            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "])")
+        },
+        TyBF16 -> {
+            bufPushStr(sb, "gs_bf16_to_f32(b"); bufPushStr(sb, intToStr(slot));
+            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "])")
+        },
+        _ -> {
+            bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
+            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "]")
+        },
     },
     RvLoadShared(slot, _, idx) -> {
         bufPushStr(sb, "sh"); bufPushStr(sb, intToStr(slot));
@@ -130,11 +148,15 @@ def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
                     bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid));
                     bufPushStr(sb, " = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
                 },
-                SStoreBuf(slot, _, idx, valId) -> {
+                SStoreBuf(slot, ty, idx, valId) -> {
                     pushIndent(sb, depth);
                     bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
                     bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
-                    bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
+                    match ty {
+                        TyF16 -> { bufPushStr(sb, "] = gs_f32_to_f16(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n") },
+                        TyBF16 -> { bufPushStr(sb, "] = gs_f32_to_bf16(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n") },
+                        _ -> { bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n") },
+                    }
                 },
                 SStoreShared(slot, _, idx, valId) -> {
                     pushIndent(sb, depth);
@@ -199,6 +221,12 @@ def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
 
 pub def emitCudaKernel(ir: KernelIR): String = {
     let sb = bufNew();
+    bufPushStr(sb, "static __device__ inline float gs_bf16_to_f32(unsigned short h) { return __uint_as_float(((unsigned int)h) << 16); }\n");
+    bufPushStr(sb, "static __device__ inline unsigned short gs_f32_to_bf16(float f) { unsigned int u = __float_as_uint(f); return (unsigned short)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16); }\n");
+    bufPushStr(sb, "static __device__ inline float gs_f16_to_f32(unsigned short h) { unsigned int s = (unsigned int)(h & 0x8000u) << 16; unsigned int e = (h >> 10) & 0x1Fu; unsigned int m = h & 0x3FFu; if (e == 0) return __uint_as_float(s); if (e == 31) return __uint_as_float(s | 0x7F800000u | (m << 13)); return __uint_as_float(s | ((e + 112u) << 23) | (m << 13)); }\n");
+    bufPushStr(sb, "static __device__ inline unsigned short gs_f32_to_f16(float f) { unsigned int u = __float_as_uint(f); unsigned int s = (u >> 16) & 0x8000u; int e = (int)((u >> 23) & 0xFFu) - 127 + 15; unsigned int m = u & 0x7FFFFFu; if (e <= 0) return (unsigned short)s; if (e >= 31) return (unsigned short)(s | 0x7C00u); return (unsigned short)(s | ((unsigned int)e << 10) | ((m + 0x1000u) >> 13)); }\n");
+    bufPushStr(sb, "static __device__ inline float gs_warp_sum(float v) { unsigned int mask = __activemask(); for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(mask, v, o); return __shfl_sync(mask, v, 0); }\n");
+    bufPushStr(sb, "static __device__ inline float gs_warp_max(float v) { unsigned int mask = __activemask(); for (int o = 16; o > 0; o >>= 1) { float x = __shfl_down_sync(mask, v, o); if (x > v) v = x; } return __shfl_sync(mask, v, 0); }\n\n");
     bufPushStr(sb, "extern \"C\" __global__ void k_main(\n");
     let nb = vecLen(ir.bufTys);
     let i = cellNew(0);
@@ -214,14 +242,16 @@ pub def emitCudaKernel(ir: KernelIR): String = {
     };
     bufPushStr(sb, "  const unsigned int* sc,\n");
     bufPushStr(sb, "  int grid_x,\n");
+    bufPushStr(sb, "  int grid_y,\n");
     bufPushStr(sb, "  int block_size) {\n");
     bufPushStr(sb, "  int gs_bid = (int)blockIdx.x;\n");
+    bufPushStr(sb, "  int gs_bidy = (int)blockIdx.y;\n");
     bufPushStr(sb, "  int gs_lid = (int)threadIdx.x;\n");
     bufPushStr(sb, "  int gs_tid = gs_bid * (int)blockDim.x + gs_lid;\n");
 
     match ir.launchMode {
         LaunchElements -> bufPushStr(sb, "  if (gs_tid >= grid_x) return;\n"),
-        LaunchBlocks(_) -> bufPushStr(sb, "  if (gs_bid >= grid_x) return;\n"),
+        LaunchBlocks(_) -> bufPushStr(sb, "  if (gs_bid >= grid_x || gs_bidy >= grid_y) return;\n"),
     };
 
     let ns = vecLen(ir.sharedDecls);

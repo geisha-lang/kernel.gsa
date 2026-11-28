@@ -14,12 +14,14 @@ use sys.ffi.{dlOpen, dlSym}
 use kernel.device.fpRawI64
 use kernel.ir.{
     KernelIR, LaunchMode, LaunchElements, LaunchBlocks,
-    ScalarTy, TyF32, TyI32, TyBool,
+    ScalarTy, TyF32, TyI32, TyBool, TyF16, TyBF16,
     UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax, OpAtan2,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
     AtomicOp, AtomAdd, AtomMin, AtomMax,
-    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
+    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool,
+    RvThreadId, RvBlockId, RvBlockIdY, RvLocalId, RvGridDim, RvGridDimY, RvBlockDim,
+    RvWarpReduceSum, RvWarpReduceMax,
     RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf, RvLoadShared,
     Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier
 }
@@ -31,6 +33,7 @@ extern ptr noalloc def call_cpu_kernel(
     bufs: ScopedPtr,
     scalars: ScopedPtr,
     gridX: Int,
+    gridY: Int,
     blockSize: Int,
     parThreshold: Int
 ): Void
@@ -39,6 +42,8 @@ def cTy(ty: ScalarTy): String = match ty {
     TyF32 -> "float",
     TyI32 -> "int32_t",
     TyBool -> "bool",
+    TyF16 -> "uint16_t",
+    TyBF16 -> "uint16_t",
 }
 
 def pushIndent(sb: StringBuf, depth: Int): Void = {
@@ -76,9 +81,13 @@ def emitCRVal(sb: StringBuf, rv: RVal, suffix: String): Void = match rv {
     RvLitBool(v) -> bufPushStr(sb, if (v) "true" else "false"),
     RvThreadId -> bufPushStr(sb, "gs_tid"),
     RvBlockId -> bufPushStr(sb, "gs_bid"),
+    RvBlockIdY -> bufPushStr(sb, "gs_bidy"),
     RvLocalId -> bufPushStr(sb, "gs_lid"),
     RvGridDim -> bufPushStr(sb, "grid_x"),
+    RvGridDimY -> bufPushStr(sb, "grid_y"),
     RvBlockDim -> bufPushStr(sb, "block_size"),
+    RvWarpReduceSum(a) -> { bufPushStr(sb, "v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, suffix) },
+    RvWarpReduceMax(a) -> { bufPushStr(sb, "v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, suffix) },
     RvUnary(op, a) -> {
         let va = "v" + intToStr(a) + suffix;
         match op {
@@ -137,9 +146,19 @@ def emitCRVal(sb: StringBuf, rv: RVal, suffix: String): Void = match rv {
         bufPushStr(sb, " : v"); bufPushStr(sb, intToStr(e)); bufPushStr(sb, suffix); bufPushStr(sb, ")")
     },
     RvLoadLocal(vid) -> { bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid)); bufPushStr(sb, suffix) },
-    RvLoadBuf(slot, _, idx) -> {
-        bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
-        bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, suffix); bufPushStr(sb, "]")
+    RvLoadBuf(slot, ty, idx) -> match ty {
+        TyF16 -> {
+            bufPushStr(sb, "gs_f16_to_f32(b"); bufPushStr(sb, intToStr(slot));
+            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, suffix); bufPushStr(sb, "])")
+        },
+        TyBF16 -> {
+            bufPushStr(sb, "gs_bf16_to_f32(b"); bufPushStr(sb, intToStr(slot));
+            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, suffix); bufPushStr(sb, "])")
+        },
+        _ -> {
+            bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
+            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, suffix); bufPushStr(sb, "]")
+        },
     },
     RvLoadShared(slot, _, idx) -> {
         bufPushStr(sb, "sh"); bufPushStr(sb, intToStr(slot));
@@ -168,11 +187,15 @@ def emitCStmtsFlat(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
                     bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid));
                     bufPushStr(sb, " = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
                 },
-                SStoreBuf(slot, _, idx, valId) -> {
+                SStoreBuf(slot, ty, idx, valId) -> {
                     pushIndent(sb, depth);
                     bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
                     bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
-                    bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
+                    match ty {
+                        TyF16 -> { bufPushStr(sb, "] = gs_f32_to_f16(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n") },
+                        TyBF16 -> { bufPushStr(sb, "] = gs_f32_to_bf16(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n") },
+                        _ -> { bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n") },
+                    }
                 },
                 SStoreShared(slot, _, idx, valId) -> {
                     pushIndent(sb, depth);
@@ -294,11 +317,15 @@ def emitCStmtsIndexed(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
                     bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid)); bufPushStr(sb, sfx);
                     bufPushStr(sb, " = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, sfx); bufPushStr(sb, ";\n")
                 },
-                SStoreBuf(slot, _, idx, valId) -> {
+                SStoreBuf(slot, ty, idx, valId) -> {
                     pushIndent(sb, depth);
                     bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
                     bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, sfx);
-                    bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, sfx); bufPushStr(sb, ";\n")
+                    match ty {
+                        TyF16 -> { bufPushStr(sb, "] = gs_f32_to_f16(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, sfx); bufPushStr(sb, ");\n") },
+                        TyBF16 -> { bufPushStr(sb, "] = gs_f32_to_bf16(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, sfx); bufPushStr(sb, ");\n") },
+                        _ -> { bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, sfx); bufPushStr(sb, ";\n") },
+                    }
                 },
                 SStoreShared(slot, _, idx, valId) -> {
                     pushIndent(sb, depth);
@@ -387,6 +414,32 @@ def emitCPhased(sb: StringBuf, stmts: Vec Stmt, bs: Int, depth: Int): Void = {
         match vecGet(stmts, cellGet(i)) {
             Some(st) -> match st {
                 SBarrier -> flushPhase(),
+                SLet(id, TyF32, RvWarpReduceSum(a)) -> {
+                    flushPhase();
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "for (int32_t _wb = 0; _wb < "); bufPushStr(sb, intToStr(bs)); bufPushStr(sb, "; _wb += 32) {\n");
+                    pushIndent(sb, depth + 1);
+                    bufPushStr(sb, "int32_t _we = (_wb + 32 < "); bufPushStr(sb, intToStr(bs)); bufPushStr(sb, ") ? _wb + 32 : "); bufPushStr(sb, intToStr(bs)); bufPushStr(sb, ";\n");
+                    pushIndent(sb, depth + 1);
+                    bufPushStr(sb, "float _ws = 0.0f; for (int32_t _k = _wb; _k < _we; ++_k) _ws += v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, "[_k];\n");
+                    pushIndent(sb, depth + 1);
+                    bufPushStr(sb, "for (int32_t _k = _wb; _k < _we; ++_k) v"); bufPushStr(sb, intToStr(id)); bufPushStr(sb, "[_k] = _ws;\n");
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "}\n")
+                },
+                SLet(id, TyF32, RvWarpReduceMax(a)) -> {
+                    flushPhase();
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "for (int32_t _wb = 0; _wb < "); bufPushStr(sb, intToStr(bs)); bufPushStr(sb, "; _wb += 32) {\n");
+                    pushIndent(sb, depth + 1);
+                    bufPushStr(sb, "int32_t _we = (_wb + 32 < "); bufPushStr(sb, intToStr(bs)); bufPushStr(sb, ") ? _wb + 32 : "); bufPushStr(sb, intToStr(bs)); bufPushStr(sb, ";\n");
+                    pushIndent(sb, depth + 1);
+                    bufPushStr(sb, "float _wm = v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, "[_wb]; for (int32_t _k = _wb + 1; _k < _we; ++_k) if (v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, "[_k] > _wm) _wm = v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, "[_k];\n");
+                    pushIndent(sb, depth + 1);
+                    bufPushStr(sb, "for (int32_t _k = _wb; _k < _we; ++_k) v"); bufPushStr(sb, intToStr(id)); bufPushStr(sb, "[_k] = _wm;\n");
+                    pushIndent(sb, depth);
+                    bufPushStr(sb, "}\n")
+                },
                 SFor(iv, lo, hi, step, body) ->
                     if (stmtsContainBarrier(body)) {
                         flushPhase();
@@ -431,6 +484,11 @@ pub def emitCpuKernelC(ir: KernelIR): String = {
     let sb = bufNew();
     bufPushStr(sb, "#include <stdint.h>\n#include <stdbool.h>\n#include <math.h>\n#include <string.h>\n#include <stdatomic.h>\n#include <pthread.h>\n\n");
     bufPushStr(sb, "static inline float gs_u32_to_f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }\n");
+    bufPushStr(sb, "static inline uint32_t gs_f32_to_u32(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }\n");
+    bufPushStr(sb, "static inline float gs_bf16_to_f32(uint16_t h) { return gs_u32_to_f32(((uint32_t)h) << 16); }\n");
+    bufPushStr(sb, "static inline uint16_t gs_f32_to_bf16(float f) { uint32_t u = gs_f32_to_u32(f); return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16); }\n");
+    bufPushStr(sb, "static inline float gs_f16_to_f32(uint16_t h) { uint32_t s = (uint32_t)(h & 0x8000u) << 16; uint32_t e = (h >> 10) & 0x1Fu; uint32_t m = h & 0x3FFu; if (e == 0) return gs_u32_to_f32(s); if (e == 31) return gs_u32_to_f32(s | 0x7F800000u | (m << 13)); return gs_u32_to_f32(s | ((e + 112u) << 23) | (m << 13)); }\n");
+    bufPushStr(sb, "static inline uint16_t gs_f32_to_f16(float f) { uint32_t u = gs_f32_to_u32(f); uint32_t s = (u >> 16) & 0x8000u; int e = (int)((u >> 23) & 0xFFu) - 127 + 15; uint32_t m = u & 0x7FFFFFu; if (e <= 0) return (uint16_t)s; if (e >= 31) return (uint16_t)(s | 0x7C00u); return (uint16_t)(s | ((uint32_t)e << 10) | ((m + 0x1000u) >> 13)); }\n");
     bufPushStr(sb, "static inline void gs_atomic_add_f32(float* ptr, float val) {\n");
     bufPushStr(sb, "  _Atomic uint32_t* addr = (_Atomic uint32_t*)ptr;\n");
     bufPushStr(sb, "  uint32_t expected = atomic_load_explicit(addr, memory_order_relaxed);\n");
@@ -442,8 +500,8 @@ pub def emitCpuKernelC(ir: KernelIR): String = {
     bufPushStr(sb, "  }\n}\n\n");
     bufPushStr(sb, "static inline void gs_atomic_add_i32(int32_t* ptr, int32_t val) {\n");
     bufPushStr(sb, "  atomic_fetch_add_explicit((_Atomic int32_t*)ptr, val, memory_order_relaxed);\n}\n\n");
-    bufPushStr(sb, "static void k_range(void** bufs, const uint32_t* sc, int32_t start_x, int32_t end_x, int32_t grid_x, int32_t block_size) {\n");
-    bufPushStr(sb, "  (void)sc; (void)grid_x; (void)block_size;\n");
+    bufPushStr(sb, "static void k_range(void** bufs, const uint32_t* sc, int32_t start_x, int32_t end_x, int32_t grid_x, int32_t grid_y, int32_t block_size) {\n");
+    bufPushStr(sb, "  (void)sc; (void)grid_x; (void)grid_y; (void)block_size;\n");
     let nb = vecLen(ir.bufTys);
     let i = cellNew(0);
     while (cellGet(i) < nb) {
@@ -461,6 +519,7 @@ pub def emitCpuKernelC(ir: KernelIR): String = {
 
     match ir.launchMode {
         LaunchBlocks(bs) -> {
+            bufPushStr(sb, "  for (int32_t gs_bidy = 0; gs_bidy < grid_y; ++gs_bidy)\n");
             bufPushStr(sb, "  for (int32_t gs_bid = start_x; gs_bid < end_x; ++gs_bid) {\n");
             let ns = vecLen(ir.sharedDecls);
             let j = cellNew(0);
@@ -487,6 +546,7 @@ pub def emitCpuKernelC(ir: KernelIR): String = {
             bufPushStr(sb, "  }\n")
         },
         LaunchElements -> {
+            bufPushStr(sb, "  int32_t gs_bidy = 0; (void)gs_bidy;\n");
             bufPushStr(sb, "  for (int32_t gs_tid = start_x; gs_tid < end_x; ++gs_tid) {\n");
             bufPushStr(sb, "    int32_t gs_bid = gs_tid / block_size;\n");
             bufPushStr(sb, "    int32_t gs_lid = gs_tid % block_size;\n");
@@ -496,19 +556,19 @@ pub def emitCpuKernelC(ir: KernelIR): String = {
         },
     };
     bufPushStr(sb, "}\n\n");
-    bufPushStr(sb, "typedef struct { void** bufs; const uint32_t* sc; int32_t lo; int32_t hi; int32_t grid_x; int32_t block_size; } GsTask;\n");
-    bufPushStr(sb, "static void* gs_worker(void* arg) { GsTask* t = (GsTask*)arg; k_range(t->bufs, t->sc, t->lo, t->hi, t->grid_x, t->block_size); return NULL; }\n");
-    bufPushStr(sb, "void k_main(void** bufs, const uint32_t* sc, int32_t grid_x, int32_t block_size, int32_t par_thresh) {\n");
-    bufPushStr(sb, "  if (grid_x < par_thresh) { k_range(bufs, sc, 0, grid_x, grid_x, block_size); return; }\n");
+    bufPushStr(sb, "typedef struct { void** bufs; const uint32_t* sc; int32_t lo; int32_t hi; int32_t grid_x; int32_t grid_y; int32_t block_size; } GsTask;\n");
+    bufPushStr(sb, "static void* gs_worker(void* arg) { GsTask* t = (GsTask*)arg; k_range(t->bufs, t->sc, t->lo, t->hi, t->grid_x, t->grid_y, t->block_size); return NULL; }\n");
+    bufPushStr(sb, "void k_main(void** bufs, const uint32_t* sc, int32_t grid_x, int32_t grid_y, int32_t block_size, int32_t par_thresh) {\n");
+    bufPushStr(sb, "  if (grid_x < par_thresh) { k_range(bufs, sc, 0, grid_x, grid_x, grid_y, block_size); return; }\n");
     bufPushStr(sb, "  int32_t nt = grid_x < 8 ? grid_x : 8;\n");
     bufPushStr(sb, "  int32_t chunk = (grid_x + nt - 1) / nt;\n");
     bufPushStr(sb, "  pthread_t th[8]; GsTask tasks[8]; int32_t spawned = 0;\n");
     bufPushStr(sb, "  for (int32_t i = 0; i < nt - 1; ++i) {\n");
     bufPushStr(sb, "    int32_t lo = i * chunk; int32_t hi = lo + chunk; if (hi > grid_x) hi = grid_x;\n");
-    bufPushStr(sb, "    if (lo < hi) { tasks[spawned] = (GsTask){ bufs, sc, lo, hi, grid_x, block_size }; pthread_create(&th[spawned], NULL, gs_worker, &tasks[spawned]); spawned++; }\n");
+    bufPushStr(sb, "    if (lo < hi) { tasks[spawned] = (GsTask){ bufs, sc, lo, hi, grid_x, grid_y, block_size }; pthread_create(&th[spawned], NULL, gs_worker, &tasks[spawned]); spawned++; }\n");
     bufPushStr(sb, "  }\n");
     bufPushStr(sb, "  int32_t last_lo = (nt - 1) * chunk;\n");
-    bufPushStr(sb, "  if (last_lo < grid_x) k_range(bufs, sc, last_lo, grid_x, grid_x, block_size);\n");
+    bufPushStr(sb, "  if (last_lo < grid_x) k_range(bufs, sc, last_lo, grid_x, grid_x, grid_y, block_size);\n");
     bufPushStr(sb, "  for (int32_t i = 0; i < spawned; ++i) pthread_join(th[i], NULL);\n");
     bufPushStr(sb, "}\n");
     bufToString(sb)
@@ -590,9 +650,10 @@ pub def cpuDispatch(
     cpuBufs: Vec ForeignPtr,
     scalarBits: Vec Int,
     gridX: Int,
+    gridY: Int,
     blockSize: Int,
     byGroups: Bool
-): Void = if (ptrIsNull(fnPtr) || gridX <= 0) () else {
+): Void = if (ptrIsNull(fnPtr) || gridX <= 0 || gridY <= 0) () else {
     let nBufs = vecLen(cpuBufs);
     let bufBytes = if (nBufs > 0) nBufs * 8 else 8;
     let nSc = vecLen(scalarBits);
@@ -621,7 +682,7 @@ pub def cpuDispatch(
                     cellSet(si, idx + 1)
                 }
             };
-            call_cpu_kernel(fnPtr, bufSp, scSp, gridX, blockSize, parThreshold)
+            call_cpu_kernel(fnPtr, bufSp, scSp, gridX, gridY, blockSize, parThreshold)
         })
     )
 }

@@ -11,13 +11,15 @@
 use std.generic
 use std.option.Option
 use kernel.device.{
-    Device, RawBuf, rawBufNew, rawBufFromExternal, rawBufZero,
-    rawBufGetF32, rawBufSetF32, rawBufGetI32, rawBufSetI32
+    Device, RawBuf, rawBufNew, rawBufNew16, rawBufFromExternal, rawBufZero,
+    rawBufGetF32, rawBufSetF32, rawBufGetI32, rawBufSetI32, rawBufGetU16, rawBufSetU16,
+    floatToF16Bits, f16BitsToFloat, floatToBf16Bits, bf16BitsToFloat
 }
-use kernel.ir.{TyF32, TyI32, activeBuilder, captureBufSlot}
+use kernel.ir.{TyF32, TyI32, TyF16, TyBF16, activeBuilder, captureBufSlot}
 use kernel.edsl.{
     ExprF, ExprI, i32, bitAnd, bitOr, shlI,
-    bufReadF, bufWriteF, bufAtomicAddF, bufReadI, bufWriteI, bufAtomicAddI
+    bufReadF, bufWriteF, bufAtomicAddF, bufReadI, bufWriteI, bufAtomicAddI,
+    bufReadF16, bufWriteF16, bufReadBF16, bufWriteBF16
 }
 use kernel.linalg.{Vec2, Mat2, vec2, mat2}
 
@@ -168,6 +170,32 @@ pub def field1DI(dev: Device, n: Int): FieldI =
 pub def fieldZeroI(f: FieldI): Void = rawBufZero(f.buf)
 pub def fieldGet1I(f: FieldI, i: Int): Int = rawBufGetI32(f.buf, i)
 pub def fieldSet1I(f: FieldI, i: Int, v: Int): Void = rawBufSetI32(f.buf, i, v)
+
+// Half-precision FP16 & BF16 storage fields (half memory bandwidth, FP32 register compute!)
+pub data FieldF16  { buf: RawBuf, dim0: Int, dim1: Int }
+pub data FieldBF16 { buf: RawBuf, dim0: Int, dim1: Int }
+
+pub def field1DF16(dev: Device, n: Int): FieldF16 = FieldF16 { buf: rawBufNew16(dev, n), dim0: n, dim1: 1 }
+pub def field1DBF16(dev: Device, n: Int): FieldBF16 = FieldBF16 { buf: rawBufNew16(dev, n), dim0: n, dim1: 1 }
+
+pub def fieldGet1F16(f: FieldF16, i: Int): Float = f16BitsToFloat(rawBufGetU16(f.buf, i))
+pub def fieldSet1F16(f: FieldF16, i: Int, v: Float): Void = rawBufSetU16(f.buf, i, floatToF16Bits(v))
+pub def fieldGet1BF16(f: FieldBF16, i: Int): Float = bf16BitsToFloat(rawBufGetU16(f.buf, i))
+pub def fieldSet1BF16(f: FieldBF16, i: Int, v: Float): Void = rawBufSetU16(f.buf, i, floatToBf16Bits(v))
+
+pub data HandleF16  { slot: Int }
+pub data HandleBF16 { slot: Int }
+
+pub def useFieldF16(f: FieldF16): HandleF16 =
+    HandleF16 { slot: captureBufSlot(activeBuilder(), f.buf, TyF16) }
+
+pub def useFieldBF16(f: FieldBF16): HandleBF16 =
+    HandleBF16 { slot: captureBufSlot(activeBuilder(), f.buf, TyBF16) }
+
+pub def read1F16(h: HandleF16, i: ExprI): ExprF = bufReadF16(h.slot, i)
+pub def write1F16(h: HandleF16, i: ExprI, v: ExprF): Void = bufWriteF16(h.slot, i, v)
+pub def read1BF16(h: HandleBF16, i: ExprI): ExprF = bufReadBF16(h.slot, i)
+pub def write1BF16(h: HandleBF16, i: ExprI, v: ExprF): Void = bufWriteBF16(h.slot, i, v)
 
 // ============================================================================
 // Multi-Channel StructField (`SoA` <-> `AoS` <-> `Morton` SNode Decoupling)

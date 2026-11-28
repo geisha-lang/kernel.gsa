@@ -7,12 +7,14 @@ use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
 use std.str.intToStr
 use kernel.ir.{
     KernelIR, LaunchMode, LaunchElements, LaunchBlocks,
-    ScalarTy, TyF32, TyI32, TyBool,
+    ScalarTy, TyF32, TyI32, TyBool, TyF16, TyBF16,
     UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax, OpAtan2,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
     AtomicOp, AtomAdd, AtomMin, AtomMax,
-    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool, RvThreadId, RvBlockId, RvLocalId, RvGridDim, RvBlockDim,
+    RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool,
+    RvThreadId, RvBlockId, RvBlockIdY, RvLocalId, RvGridDim, RvGridDimY, RvBlockDim,
+    RvWarpReduceSum, RvWarpReduceMax,
     RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf, RvLoadShared,
     Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier
 }
@@ -21,6 +23,8 @@ def mslTy(ty: ScalarTy): String = match ty {
     TyF32 -> "float",
     TyI32 -> "int",
     TyBool -> "bool",
+    TyF16 -> "half",
+    TyBF16 -> "ushort",
 }
 
 def pushIndent(sb: StringBuf, depth: Int): Void = {
@@ -38,9 +42,13 @@ def emitMslRVal(sb: StringBuf, rv: RVal): Void = match rv {
     RvLitBool(v) -> bufPushStr(sb, if (v) "true" else "false"),
     RvThreadId -> bufPushStr(sb, "int(gs_tid)"),
     RvBlockId -> bufPushStr(sb, "int(gs_bid)"),
+    RvBlockIdY -> bufPushStr(sb, "int(gs_bidy)"),
     RvLocalId -> bufPushStr(sb, "int(gs_lid)"),
     RvGridDim -> bufPushStr(sb, "int(dims[0])"),
+    RvGridDimY -> bufPushStr(sb, "int(dims[2])"),
     RvBlockDim -> bufPushStr(sb, "int(dims[1])"),
+    RvWarpReduceSum(a) -> { bufPushStr(sb, "simd_sum(v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, ")") },
+    RvWarpReduceMax(a) -> { bufPushStr(sb, "simd_max(v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, ")") },
     RvUnary(op, a) -> {
         let va = "v" + intToStr(a);
         match op {
@@ -99,9 +107,19 @@ def emitMslRVal(sb: StringBuf, rv: RVal): Void = match rv {
         bufPushStr(sb, " : v"); bufPushStr(sb, intToStr(e)); bufPushStr(sb, ")")
     },
     RvLoadLocal(vid) -> { bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid)) },
-    RvLoadBuf(slot, _, idx) -> {
-        bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
-        bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "]")
+    RvLoadBuf(slot, ty, idx) -> match ty {
+        TyF16 -> {
+            bufPushStr(sb, "float(b"); bufPushStr(sb, intToStr(slot));
+            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "])")
+        },
+        TyBF16 -> {
+            bufPushStr(sb, "as_type<float>(uint(b"); bufPushStr(sb, intToStr(slot));
+            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "]) << 16)")
+        },
+        _ -> {
+            bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
+            bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "]")
+        },
     },
     RvLoadShared(slot, _, idx) -> {
         bufPushStr(sb, "sh"); bufPushStr(sb, intToStr(slot));
@@ -130,11 +148,15 @@ def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
                     bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid));
                     bufPushStr(sb, " = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
                 },
-                SStoreBuf(slot, _, idx, valId) -> {
+                SStoreBuf(slot, ty, idx, valId) -> {
                     pushIndent(sb, depth);
                     bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
                     bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
-                    bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n")
+                    match ty {
+                        TyF16 -> { bufPushStr(sb, "] = half(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n") },
+                        TyBF16 -> { bufPushStr(sb, "] = ushort((as_type<uint>(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ") + 0x7FFFu + ((as_type<uint>(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ") >> 16) & 1u)) >> 16);\n") },
+                        _ -> { bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n") },
+                    }
                 },
                 SStoreShared(slot, _, idx, valId) -> {
                     pushIndent(sb, depth);
@@ -239,13 +261,14 @@ pub def emitMslKernel(ir: KernelIR): String = {
     };
     bufPushStr(sb, "  constant uint* sc [[buffer("); bufPushStr(sb, intToStr(nb)); bufPushStr(sb, ")]],\n");
     bufPushStr(sb, "  constant int* dims [[buffer("); bufPushStr(sb, intToStr(nb + 1)); bufPushStr(sb, ")]],\n");
-    bufPushStr(sb, "  uint gs_tid [[thread_position_in_grid]],\n");
-    bufPushStr(sb, "  uint gs_bid [[threadgroup_position_in_grid]],\n");
-    bufPushStr(sb, "  uint gs_lid [[thread_position_in_threadgroup]]) {\n");
+    bufPushStr(sb, "  uint3 gs_tid3 [[thread_position_in_grid]],\n");
+    bufPushStr(sb, "  uint3 gs_bid3 [[threadgroup_position_in_grid]],\n");
+    bufPushStr(sb, "  uint3 gs_lid3 [[thread_position_in_threadgroup]]) {\n");
+    bufPushStr(sb, "  uint gs_tid = gs_tid3.x; uint gs_bid = gs_bid3.x; uint gs_bidy = gs_bid3.y; uint gs_lid = gs_lid3.x;\n");
 
     match ir.launchMode {
         LaunchElements -> bufPushStr(sb, "  if (int(gs_tid) >= dims[0]) return;\n"),
-        LaunchBlocks(_) -> bufPushStr(sb, "  if (int(gs_bid) >= dims[0]) return;\n"),
+        LaunchBlocks(_) -> bufPushStr(sb, "  if (int(gs_bid) >= dims[0] || int(gs_bidy) >= dims[2]) return;\n"),
     };
 
     let ns = vecLen(ir.sharedDecls);

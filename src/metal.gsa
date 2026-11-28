@@ -162,11 +162,11 @@ def dispatchThreads1d(enc: Ptr, totalThreads: Int, tgSize: Int): Void = {
     )
 }
 
-def dispatchGroups1d(enc: Ptr, nGroups: Int, tgSize: Int): Void =
+def dispatchGroups2d(enc: Ptr, nGroupsX: Int, nGroupsY: Int, tgSize: Int): Void =
     withAlloca(24, (gridSz) ->
         withAlloca(24, (tgSz) -> {
-            scopedPtrWriteI64Le(gridSz, intToI64(0), intToI64(if (nGroups > 0) nGroups else 1));
-            scopedPtrWriteI64Le(gridSz, intToI64(8), intToI64(1));
+            scopedPtrWriteI64Le(gridSz, intToI64(0), intToI64(if (nGroupsX > 0) nGroupsX else 1));
+            scopedPtrWriteI64Le(gridSz, intToI64(8), intToI64(if (nGroupsY > 0) nGroupsY else 1));
             scopedPtrWriteI64Le(gridSz, intToI64(16), intToI64(1));
             scopedPtrWriteI64Le(tgSz, intToI64(0), intToI64(tgSize));
             scopedPtrWriteI64Le(tgSz, intToI64(8), intToI64(1));
@@ -179,17 +179,18 @@ def dispatchGroups1d(enc: Ptr, nGroups: Int, tgSize: Int): Void =
 // Buffer layout expected by generated MSL:
 //   buffer(0 .. nBufs-1): user field buffers
 //   buffer(nBufs):        constant uint* sc    (lossless 32-bit uniform bits for f32/i32)
-//   buffer(nBufs + 1):    constant int* dims   (gridX, blockSize, 1, 1)
+//   buffer(nBufs + 1):    constant int* dims   (gridX, blockSize, gridY, 1)
 pub def metalDispatch(
     pso: Ptr,
     gpuBufs: Vec (Option ForeignPtr),
     scalarBits: Vec Int,
     gridX: Int,
+    gridY: Int,
     blockSize: Int,
     byGroups: Bool
 ): Void = match getMetalCtx() {
     None -> (),
-    Some(ctx) -> if (ptrIsNull(pso) || gridX <= 0) () else {
+    Some(ctx) -> if (ptrIsNull(pso) || gridX <= 0 || gridY <= 0) () else {
         let pool = c_pool_push();
         let cb = ensureCmdBuf(ctx);
         let enc = msg0(cb, c_sel("computeCommandEncoder"));
@@ -229,12 +230,12 @@ pub def metalDispatch(
         withAlloca(16, (dimSp) -> {
             scopedPtrWriteI32Le(dimSp, 0, gridX);
             scopedPtrWriteI32Le(dimSp, 4, blockSize);
-            scopedPtrWriteI32Le(dimSp, 8, 1);
+            scopedPtrWriteI32Le(dimSp, 8, gridY);
             scopedPtrWriteI32Le(dimSp, 12, 1);
             msg3_v_spi64i64(enc, selBytes, dimSp, intToI64(16), intToI64(nBufs + 1))
         });
 
-        if (byGroups) dispatchGroups1d(enc, gridX, blockSize)
+        if (byGroups) dispatchGroups2d(enc, gridX, gridY, blockSize)
         else dispatchThreads1d(enc, gridX, blockSize);
 
         msg0_v(enc, c_sel("endEncoding"));

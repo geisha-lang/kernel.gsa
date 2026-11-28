@@ -1,11 +1,16 @@
 // Zero-`nvcc` Dynamic NVIDIA CUDA Driver + NVRTC Runtime (`kernel.cuda`).
 // Dynamically loads `libcuda.so.1` and `libnvrtc.so` via `sys.ffi.dlOpen` at runtime.
-// Gracefully reports `cudaAvailable() == false` on non-NVIDIA hosts (e.g. macOS) with zero link dependencies.
+// Supports full NVRTC -> PTX -> cuModuleLoadData -> cuModuleGetFunction -> cuLaunchKernel closure
+// with zero static CUDA link dependencies (gracefully returns `cudaAvailable() == false` on macOS).
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecLen, vecGet}
+use std.str.intToStr
 use sys.ffi.{dlOpen, dlSym}
 
+extern noalloc "gc_foreign_ptr_get" def cu_fp_raw_i64(fp: ForeignPtr): Int64
+
+// CUDA Driver API (all opaque handles passed as 64-bit Int64 / Ptr per LP64 C ABI)
 extern ptr def cu_init(fp: Ptr, flags: Int): Int
 extern ptr def cu_dev_get(fp: Ptr, outDev: ScopedPtr, ordinal: Int): Int
 extern ptr def cu_ctx_create(fp: Ptr, outCtx: ScopedPtr, flags: Int, dev: Int): Int
@@ -15,19 +20,22 @@ extern ptr def cu_mem_free(fp: Ptr, devPtr: Int64): Int
 extern ptr def cu_memcpy_h2d(fp: Ptr, dstDev: Int64, srcHost: ScopedPtr, nbytes: Int64): Int
 extern ptr def cu_memcpy_d2h(fp: Ptr, dstHost: ScopedPtr, srcDev: Int64, nbytes: Int64): Int
 extern ptr def cu_mod_load_data(fp: Ptr, outMod: ScopedPtr, ptx: ScopedPtr): Int
-extern ptr def cu_mod_get_fn(fp: Ptr, outFn: ScopedPtr, modH: Ptr, name: String): Int
+extern ptr def cu_mod_get_fn(fp: Ptr, outFn: ScopedPtr, modH: Int64, name: String): Int
 extern ptr noalloc def cu_launch_kernel(
-    fp: Ptr, cuFn: Ptr,
+    fp: Ptr, cuFn: Int64,
     gx: Int, gy: Int, gz: Int,
     bx: Int, by: Int, bz: Int,
     sharedBytes: Int, stream: Ptr,
     kernelParams: ScopedPtr, extra: Ptr
 ): Int
 
+// NVRTC Runtime Compilation API
 extern ptr def nvrtc_create(fp: Ptr, outProg: ScopedPtr, src: String, name: String, nHdr: Int, hdrs: Ptr, incNames: Ptr): Int
-extern ptr def nvrtc_compile(fp: Ptr, prog: Ptr, nOpts: Int, opts: Ptr): Int
-extern ptr def nvrtc_ptx_size(fp: Ptr, prog: Ptr, outSz: ScopedPtr): Int
-extern ptr def nvrtc_get_ptx(fp: Ptr, prog: Ptr, dst: ScopedPtr): Int
+extern ptr def nvrtc_compile(fp: Ptr, prog: Int64, nOpts: Int, opts: Ptr): Int
+extern ptr def nvrtc_log_size(fp: Ptr, prog: Int64, outSz: ScopedPtr): Int
+extern ptr def nvrtc_get_log(fp: Ptr, prog: Int64, dst: ScopedPtr): Int
+extern ptr def nvrtc_ptx_size(fp: Ptr, prog: Int64, outSz: ScopedPtr): Int
+extern ptr def nvrtc_get_ptx(fp: Ptr, prog: Int64, dst: ScopedPtr): Int
 extern ptr def nvrtc_destroy(fp: Ptr, progPtr: ScopedPtr): Int
 
 data CudaCtx {
@@ -41,9 +49,13 @@ data CudaCtx {
     cuLaunch: Ptr,
     nvCreate: Ptr,
     nvCompile: Ptr,
+    nvLogSize: Ptr,
+    nvGetLog: Ptr,
     nvPtxSize: Ptr,
     nvGetPtx: Ptr,
     nvDestroy: Ptr,
+    scDevPtr: Cell Int64,
+    scDevCap: Cell Int64,
 }
 
 def gCudaCtx: Cell (Option CudaCtx) = cellNew(None)
@@ -66,8 +78,19 @@ def getCudaCtx(): Option CudaCtx =
     if (cellGet(gCudaInited)) cellGet(gCudaCtx)
     else {
         cellSet(gCudaInited, true);
-        let cuLibOpt = tryOpenAny(["libcuda.so.1", "libcuda.so"]);
-        let nvLibOpt = tryOpenAny(["libnvrtc.so", "libnvrtc.so.12", "libnvrtc.so.11.2"]);
+        let cuLibOpt = tryOpenAny([
+            "libcuda.so.1",
+            "libcuda.so",
+            "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+            "/usr/local/cuda/lib64/stubs/libcuda.so"
+        ]);
+        let nvLibOpt = tryOpenAny([
+            "libnvrtc.so",
+            "libnvrtc.so.12",
+            "libnvrtc.so.11.2",
+            "/usr/local/cuda/lib64/libnvrtc.so",
+            "/usr/local/cuda/lib64/libnvrtc.so.12"
+        ]);
         match (cuLibOpt, nvLibOpt) {
             (Some(cuLib), Some(nvLib)) -> {
                 let pInit = symOrNull(cuLib, "cuInit");
@@ -83,6 +106,8 @@ def getCudaCtx(): Option CudaCtx =
                 let pLaunch = symOrNull(cuLib, "cuLaunchKernel");
                 let pNvCreate = symOrNull(nvLib, "nvrtcCreateProgram");
                 let pNvCompile = symOrNull(nvLib, "nvrtcCompileProgram");
+                let pNvLogSz = symOrNull(nvLib, "nvrtcGetProgramLogSize");
+                let pNvGetLog = symOrNull(nvLib, "nvrtcGetProgramLog");
                 let pNvPtxSz = symOrNull(nvLib, "nvrtcGetPTXSize");
                 let pNvGetPtx = symOrNull(nvLib, "nvrtcGetPTX");
                 let pNvDestroy = symOrNull(nvLib, "nvrtcDestroyProgram");
@@ -113,9 +138,13 @@ def getCudaCtx(): Option CudaCtx =
                                 cuLaunch: pLaunch,
                                 nvCreate: pNvCreate,
                                 nvCompile: pNvCompile,
+                                nvLogSize: pNvLogSz,
+                                nvGetLog: pNvGetLog,
                                 nvPtxSize: pNvPtxSz,
                                 nvGetPtx: pNvGetPtx,
                                 nvDestroy: pNvDestroy,
+                                scDevPtr: cellNew(intToI64(0)),
+                                scDevCap: cellNew(intToI64(0)),
                             };
                             cellSet(gCudaCtx, Some(ctx));
                             Some(ctx)
@@ -141,38 +170,186 @@ pub def cudaAllocDevice(nbytes: Int64): Int64 = match getCudaCtx() {
     None -> intToI64(0),
     Some(ctx) -> withAlloca(8, (sp) -> {
         scopedPtrWriteI64Le(sp, intToI64(0), intToI64(0));
-        let _ = cu_mem_alloc(ctx.cuMemAlloc, sp, if (nbytes > intToI64(0)) nbytes else intToI64(4));
-        scopedPtrReadI64Le(sp, intToI64(0))
+        let sz = if (nbytes > intToI64(0)) nbytes else intToI64(64);
+        let rc = cu_mem_alloc(ctx.cuMemAlloc, sp, sz);
+        if (rc != 0) intToI64(0)
+        else scopedPtrReadI64Le(sp, intToI64(0))
     }),
 }
 
 pub def cudaCopyH2D(dstDev: Int64, srcHost: ForeignPtr, nbytes: Int64): Void = match getCudaCtx() {
     None -> (),
-    Some(ctx) -> withForeignPtr(srcHost, (sp) -> {
-        let _ = cu_memcpy_h2d(ctx.cuH2D, dstDev, sp, nbytes);
-        ()
-    }),
+    Some(ctx) -> if (dstDev == intToI64(0) || nbytes <= intToI64(0)) () else
+        withForeignPtr(srcHost, (sp) -> {
+            let _ = cu_memcpy_h2d(ctx.cuH2D, dstDev, sp, nbytes);
+            ()
+        }),
 }
 
 pub def cudaCopyD2H(dstHost: ForeignPtr, srcDev: Int64, nbytes: Int64): Void = match getCudaCtx() {
     None -> (),
-    Some(ctx) -> withForeignPtr(dstHost, (sp) -> {
-        let _ = cu_memcpy_d2h(ctx.cuD2H, sp, srcDev, nbytes);
-        ()
+    Some(ctx) -> if (srcDev == intToI64(0) || nbytes <= intToI64(0)) () else
+        withForeignPtr(dstHost, (sp) -> {
+            let _ = cu_memcpy_d2h(ctx.cuD2H, sp, srcDev, nbytes);
+            ()
+        }),
+}
+
+// Compile CUDA C source -> PTX via NVRTC -> load CUmodule -> return CUfunction handle (as Int64).
+pub def cudaCompileKernel(src: String, fnName: String): Int64 = match getCudaCtx() {
+    None -> intToI64(0),
+    Some(ctx) -> withAlloca(32, (sp) -> {
+        scopedPtrWriteI64Le(sp, intToI64(0), intToI64(0));
+        let rc0 = nvrtc_create(ctx.nvCreate, sp, src, "kernel.cu", 0, ptrNull(), ptrNull());
+        if (rc0 != 0) {
+            printLn("[kernel.cuda] nvrtcCreateProgram failed: rc=" + intToStr(rc0));
+            intToI64(0)
+        } else {
+            let prog = scopedPtrReadI64Le(sp, intToI64(0));
+            let rc1 = nvrtc_compile(ctx.nvCompile, prog, 0, ptrNull());
+            if (rc1 != 0) {
+                // Print NVRTC compile error log
+                let _ = nvrtc_log_size(ctx.nvLogSize, prog, scopedPtrOffset(sp, 8));
+                let logSz = scopedPtrReadI64Le(sp, intToI64(8));
+                if (logSz > intToI64(1)) {
+                    let logBuf = foreignPtrAlloc(logSz + intToI64(1));
+                    withForeignPtr(logBuf, (lsp) -> {
+                        let _ = nvrtc_get_log(ctx.nvGetLog, prog, lsp);
+                        ()
+                    });
+                    printLn("[kernel.cuda] NVRTC compile error (rc=" + intToStr(rc1) + ") for " + fnName)
+                } else {
+                    printLn("[kernel.cuda] NVRTC compile failed: rc=" + intToStr(rc1))
+                };
+                let _ = nvrtc_destroy(ctx.nvDestroy, sp);
+                intToI64(0)
+            } else {
+                let _ = nvrtc_ptx_size(ctx.nvPtxSize, prog, scopedPtrOffset(sp, 8));
+                let ptxSz = scopedPtrReadI64Le(sp, intToI64(8));
+                let ptxBuf = foreignPtrAlloc(ptxSz + intToI64(1));
+                let fnHandle = withForeignPtr(ptxBuf, (psp) -> {
+                    let _ = nvrtc_get_ptx(ctx.nvGetPtx, prog, psp);
+                    let rc2 = cu_mod_load_data(ctx.cuModLoad, scopedPtrOffset(sp, 16), psp);
+                    if (rc2 != 0) {
+                        printLn("[kernel.cuda] cuModuleLoadData failed: rc=" + intToStr(rc2));
+                        intToI64(0)
+                    } else {
+                        let modH = scopedPtrReadI64Le(sp, intToI64(16));
+                        let rc3 = cu_mod_get_fn(ctx.cuModGetFn, scopedPtrOffset(sp, 24), modH, fnName);
+                        if (rc3 != 0) {
+                            printLn("[kernel.cuda] cuModuleGetFunction(" + fnName + ") failed: rc=" + intToStr(rc3));
+                            intToI64(0)
+                        } else scopedPtrReadI64Le(sp, intToI64(24))
+                    }
+                });
+                let _ = nvrtc_destroy(ctx.nvDestroy, sp);
+                fnHandle
+            }
+        }
     }),
 }
 
-pub def cudaCompileKernel(src: String, fnName: String): Ptr = match getCudaCtx() {
-    None -> ptrNull(),
-    Some(ctx) -> withAlloca(24, (sp) -> {
-        scopedPtrWriteI64Le(sp, intToI64(0), intToI64(0));
-        let rc0 = nvrtc_create(ctx.nvCreate, sp, src, "kernel.cu", 0, ptrNull(), ptrNull());
-        if (rc0 != 0) ptrNull()
-        else {
-            let prog = scopedPtrReadI64Le(sp, intToI64(0));
-            // Use raw pointer via dlSym-compatible memory
-            let _ = prog;
-            ptrNull()
-        }
-    }),
+def ensureScalarDevBuf(ctx: CudaCtx, needBytes: Int64): Int64 =
+    if (cellGet(ctx.scDevCap) >= needBytes && cellGet(ctx.scDevPtr) != intToI64(0)) cellGet(ctx.scDevPtr)
+    else {
+        let old = cellGet(ctx.scDevPtr);
+        if (old != intToI64(0)) { let _ = cu_mem_free(ctx.cuMemFree, old); () } else ();
+        let allocSz = if (needBytes > intToI64(256)) needBytes else intToI64(256);
+        let ptr = cudaAllocDevice(allocSz);
+        cellSet(ctx.scDevPtr, ptr);
+        cellSet(ctx.scDevCap, allocSz);
+        ptr
+    }
+
+// Launch a compiled CUDA kernel (`cuFn: Int64`) with device buffer pointers, lossless 32-bit
+// scalar uniforms, and 1D/2D grid dimensions.
+// Expected CUDA C signature:
+//   extern "C" __global__ void k_main(T0* b0, ..., const unsigned int* sc, int grid_x, int grid_y, int block_size)
+pub def cudaDispatch(
+    cuFn: Int64,
+    devBufs: Vec Int64,
+    scalarBits: Vec Int,
+    gridX: Int,
+    gridY: Int,
+    blockSize: Int,
+    byGroups: Bool
+): Void = match getCudaCtx() {
+    None -> (),
+    Some(ctx) -> if (cuFn == intToI64(0) || gridX <= 0 || gridY <= 0) () else {
+        let nBufs = vecLen(devBufs);
+        let nSc = vecLen(scalarBits);
+        let scBytes = intToI64(if (nSc > 0) nSc * 4 else 4);
+        let scDev = ensureScalarDevBuf(ctx, scBytes);
+
+        // Upload uniform scalar bits to device
+        let scHost = foreignPtrAlloc(scBytes);
+        withForeignPtr(scHost, (scSp) -> {
+            if (nSc == 0) scopedPtrWriteI32Le(scSp, 0, 0)
+            else {
+                let si = cellNew(0);
+                while (cellGet(si) < nSc) {
+                    let idx = cellGet(si);
+                    match vecGet(scalarBits, idx) {
+                        Some(bits) -> scopedPtrWriteI32Le(scSp, idx * 4, bits),
+                        None -> (),
+                    };
+                    cellSet(si, idx + 1)
+                }
+            };
+            let _ = cu_memcpy_h2d(ctx.cuH2D, scDev, scSp, scBytes);
+            ()
+        });
+
+        // Pack parameter values into `valsFp` and pointers to each value into `ptrsFp`
+        // Layout in valsFp: [b0..b_{nBufs-1} (8B each)] [scDev (8B)] [gridX (4B)] [gridY (4B)] [blockSize (4B)]
+        let nParams = nBufs + 4;
+        let valsBytes = intToI64((nBufs + 1) * 8 + 16);
+        let ptrsBytes = intToI64(nParams * 8);
+        let valsFp = foreignPtrAlloc(valsBytes);
+        let ptrsFp = foreignPtrAlloc(ptrsBytes);
+        let valsBase = cu_fp_raw_i64(valsFp);
+
+        withForeignPtr(valsFp, (vSp) ->
+            withForeignPtr(ptrsFp, (pSp) -> {
+                let bi = cellNew(0);
+                while (cellGet(bi) < nBufs) {
+                    let idx = cellGet(bi);
+                    let off = intToI64(idx * 8);
+                    let dp = match vecGet(devBufs, idx) {
+                        Some(d) -> d,
+                        None -> intToI64(0),
+                    };
+                    scopedPtrWriteI64Le(vSp, off, dp);
+                    scopedPtrWriteI64Le(pSp, off, valsBase + off);
+                    cellSet(bi, idx + 1)
+                };
+                let scOff = intToI64(nBufs * 8);
+                scopedPtrWriteI64Le(vSp, scOff, scDev);
+                scopedPtrWriteI64Le(pSp, scOff, valsBase + scOff);
+
+                let gxOff = scOff + intToI64(8);
+                let gyOff = gxOff + intToI64(4);
+                let bsOff = gyOff + intToI64(4);
+                scopedPtrWriteI32Le(vSp, i64ToInt(gxOff), gridX);
+                scopedPtrWriteI32Le(vSp, i64ToInt(gyOff), gridY);
+                scopedPtrWriteI32Le(vSp, i64ToInt(bsOff), blockSize);
+
+                scopedPtrWriteI64Le(pSp, intToI64((nBufs + 1) * 8), valsBase + gxOff);
+                scopedPtrWriteI64Le(pSp, intToI64((nBufs + 2) * 8), valsBase + gyOff);
+                scopedPtrWriteI64Le(pSp, intToI64((nBufs + 3) * 8), valsBase + bsOff);
+
+                let numBlocksX = if (byGroups) gridX else (gridX + blockSize - 1) / blockSize;
+                let rc = cu_launch_kernel(
+                    ctx.cuLaunch, cuFn,
+                    numBlocksX, gridY, 1,
+                    blockSize, 1, 1,
+                    0, ptrNull(), pSp, ptrNull()
+                );
+                if (rc != 0) printLn("[kernel.cuda] cuLaunchKernel failed: rc=" + intToStr(rc)) else ()
+            })
+        );
+        // Keep valsFp alive past launch
+        let _ = cu_fp_raw_i64(valsFp);
+        ()
+    },
 }
