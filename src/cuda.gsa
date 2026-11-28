@@ -13,6 +13,8 @@ extern noalloc "gc_foreign_ptr_get" def cu_fp_raw_i64(fp: ForeignPtr): Int64
 // CUDA Driver API (all opaque handles passed as 64-bit Int64 / Ptr per LP64 C ABI)
 extern ptr def cu_init(fp: Ptr, flags: Int): Int
 extern ptr def cu_dev_get(fp: Ptr, outDev: ScopedPtr, ordinal: Int): Int
+extern ptr def cu_primary_ctx_retain(fp: Ptr, outCtx: ScopedPtr, dev: Int): Int
+extern ptr def cu_ctx_set_current(fp: Ptr, ctx: Int64): Int
 extern ptr def cu_ctx_create(fp: Ptr, outCtx: ScopedPtr, flags: Int, dev: Int): Int
 extern ptr def cu_ctx_sync(fp: Ptr): Int
 extern ptr def cu_mem_alloc(fp: Ptr, outDevPtr: ScopedPtr, nbytes: Int64): Int
@@ -95,6 +97,8 @@ def getCudaCtx(): Option CudaCtx =
             (Some(cuLib), Some(nvLib)) -> {
                 let pInit = symOrNull(cuLib, "cuInit");
                 let pDevGet = symOrNull(cuLib, "cuDeviceGet");
+                let pPrimaryRetain = symOrNull(cuLib, "cuDevicePrimaryCtxRetain");
+                let pCtxSetCur = symOrNull(cuLib, "cuCtxSetCurrent");
                 let pCtxCreate = symOrNull(cuLib, "cuCtxCreate_v2");
                 let pSync = symOrNull(cuLib, "cuCtxSynchronize");
                 let pAlloc = symOrNull(cuLib, "cuMemAlloc_v2");
@@ -121,8 +125,18 @@ def getCudaCtx(): Option CudaCtx =
                             if (rc1 != 0) false
                             else {
                                 let devOrd = scopedPtrReadI32Le(sp, 0);
-                                let rc2 = cu_ctx_create(pCtxCreate, scopedPtrOffset(sp, 8), 0, devOrd);
-                                rc2 == 0
+                                // Prefer CUDA primary context so we share the exact context & stream with libcudart/cuBLAS!
+                                if (!ptrIsNull(pPrimaryRetain) && !ptrIsNull(pCtxSetCur)) {
+                                    let rcP = cu_primary_ctx_retain(pPrimaryRetain, scopedPtrOffset(sp, 8), devOrd);
+                                    if (rcP == 0) {
+                                        let ctxH = scopedPtrReadI64Le(sp, intToI64(8));
+                                        cu_ctx_set_current(pCtxSetCur, ctxH) == 0
+                                    } else {
+                                        cu_ctx_create(pCtxCreate, scopedPtrOffset(sp, 8), 0, devOrd) == 0
+                                    }
+                                } else {
+                                    cu_ctx_create(pCtxCreate, scopedPtrOffset(sp, 8), 0, devOrd) == 0
+                                }
                             }
                         });
                         if (!ok) None

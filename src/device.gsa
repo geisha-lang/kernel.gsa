@@ -126,17 +126,22 @@ pub def rawBufNew(dev: Device, len: Int): RawBuf =
 pub def rawBufNew16(dev: Device, len: Int): RawBuf =
     rawBufNewBytes(dev, len, 2)
 
-pub def rawBufFromExternal(dev: Device, len: Int, cpuPtr: ForeignPtr, gpuOwner: Option ForeignPtr): RawBuf =
+pub def rawBufFromExternal(dev: Device, len: Int, cpuPtr: ForeignPtr, gpuOwner: Option ForeignPtr): RawBuf = {
+    let cuPtr = match dev {
+        Cuda(_) -> c_fp_raw_i64(cpuPtr),
+        _ -> intToI64(0),
+    };
     RawBuf {
         dev: dev,
         len: len,
         elemBytes: 4,
         cpuPtr: cpuPtr,
         gpuOwner: gpuOwner,
-        cudaDevPtr: intToI64(0),
+        cudaDevPtr: cuPtr,
         hostDirty: cellNew(false),
         devDirty: cellNew(false),
     }
+}
 
 pub def rawBufExport(buf: RawBuf): (Device, Int, ForeignPtr, Option ForeignPtr) =
     (buf.dev, buf.len, buf.cpuPtr, buf.gpuOwner)
