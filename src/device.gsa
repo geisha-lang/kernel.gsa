@@ -2,6 +2,7 @@
 
 use std.generic
 use std.option.{Option, Some, None}
+use kernel.grid.{safeBufCount as gridSafeBufCount, calcNumBlocks as gridCalcNumBlocks}
 use kernel.metal.{metalAvailable, metalAllocShared, metalSync}
 use kernel.cuda.{cudaAvailable, cudaSyncDev, cudaAllocDeviceOwned, cudaCopyH2DDev, cudaCopyD2HDev}
 
@@ -91,13 +92,14 @@ pub data Device : Eq {
     Cuda(Int),
 }
 
-pub verified def safeBufCount(len: Int): Int
-    ensures r -> r >= 1 && (len > 0 ==> r == len)
-= if (len > 0) len else 1
+pub verified def safeBufCount(n: Int): Int
+    ensures r -> (n <= 0 ==> r == 1) && (n > 0 ==> r == n)
+= gridSafeBufCount(n)
 
-pub verified def calcNumBlocks(total: Int, blockSize: Int): Int
-    ensures r -> ((total <= 0 || blockSize <= 0) ==> r == 0) && ((total > 0 && blockSize > 0) ==> r >= 1)
-= if (total <= 0 || blockSize <= 0) 0 else (total - 1) / blockSize + 1
+pub verified def calcNumBlocks(n: Int, blockSize: Int): Int
+    ensures r -> ((n <= 0 || blockSize <= 0) ==> r == 0)
+        && ((n > 0 && blockSize > 0) ==> (r == ((n - 1) / blockSize) + 1 && r >= 1))
+= gridCalcNumBlocks(n, blockSize)
 
 pub verified def isMetal(dev: Device): Bool
     ensures r -> r <==> match dev { Metal(_) -> true, _ -> false }
@@ -140,7 +142,7 @@ pub data RawBuf {
 }
 
 pub def rawBufNewBytes(dev: Device, len: Int, elemBytes: Int): RawBuf = {
-    let n = if (len > 0) len else 1;
+    let n = safeBufCount(len);
     let nbytes = intToI64(n) * intToI64(elemBytes);
     let (cpuFp, gpuOpt, cuPtr) = match dev {
         Metal(_) -> {
@@ -176,7 +178,7 @@ pub def rawBufNew16(dev: Device, len: Int): RawBuf =
 // Wrap an external CUDA device buffer (e.g. from `tensor.gsa`'s `t.buf`), allocating a separate
 // host mirror so host accessors safely D2H instead of dereferencing a CUdeviceptr on CPU.
 pub def rawBufFromExternalCuda(devId: Int, len: Int, elemBytes: Int, devPtrFp: ForeignPtr): RawBuf = {
-    let n = if (len > 0) len else 1;
+    let n = safeBufCount(len);
     let nbytes = intToI64(n) * intToI64(elemBytes);
     RawBuf {
         dev: Cuda(devId),

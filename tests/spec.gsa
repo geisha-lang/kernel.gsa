@@ -1117,10 +1117,11 @@ def main(): Void = {
 
     // Contract & grid-blocking regressions
     check("Contract calcNumBlocks positive & zero/neg guards",
-          calcNumBlocks(1000, 256) == 4 && calcNumBlocks(256, 256) == 1 &&
+          calcNumBlocks(1000, 256) == ((1000 - 1) / 256) + 1 &&
+          calcNumBlocks(256, 256) == 1 && calcNumBlocks(1, 256) == 1 &&
           calcNumBlocks(0, 256) == 0 && calcNumBlocks(100, 0) == 0 && calcNumBlocks(100, -4) == 0);
     check("Contract safeBufCount & morton2DHost non-neg",
-          safeBufCount(0) == 1 && safeBufCount(-5) == 1 && safeBufCount(16) == 16 &&
+          safeBufCount(0) == 1 && safeBufCount(-5) == 1 && safeBufCount(7) == 7 && safeBufCount(16) == 16 &&
           morton2DHost(0, 0) == 0 && morton2DHost(1, 0) == 1 && morton2DHost(0, 1) == 2 &&
           morton2DHost(3, 3) == 15 && morton2DHost(1024, 1024) >= 0);
     check("Contract device predicates",
