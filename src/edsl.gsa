@@ -9,7 +9,7 @@ use kernel.ir.{
     UnaryOp, OpNeg, OpAbs, OpSqrt, OpRsqrt, OpExp, OpLog, OpSin, OpCos, OpTanh, OpFloor, OpCeil, OpI2F, OpF2I, OpNot,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr, OpMin, OpMax, OpAtan2,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
-    AtomicOp, AtomAdd,
+    AtomicOp, AtomAdd, AtomOr,
     RVal, RvScalarF32, RvScalarI32, RvLitI32, RvLitBool,
     RvThreadId, RvBlockId, RvBlockIdY, RvLocalId, RvGridDim, RvGridDimY, RvBlockDim,
     RvWarpReduceSum, RvWarpReduceMax,
@@ -331,6 +331,9 @@ pub def bufWriteI(slot: Int, idx: ExprI, val: ExprI): Void =
 
 pub def bufAtomicAddI(slot: Int, idx: ExprI, val: ExprI): Void =
     emitStmt(activeBuilder(), SAtomic(AtomAdd, slot, TyI32, idx.id, val.id))
+
+pub def bufAtomicOrI(slot: Int, idx: ExprI, val: ExprI): Void =
+    emitStmt(activeBuilder(), SAtomic(AtomOr, slot, TyI32, idx.id, val.id))
 
 // Half-precision (FP16 / BF16) storage loads & stores (auto-promoted to FP32 `ExprF` in registers!)
 pub def bufReadF16(slot: Int, idx: ExprI): ExprF =

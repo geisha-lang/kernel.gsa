@@ -67,6 +67,7 @@ pub data AtomicOp : Eq {
     AtomAdd,
     AtomMin,
     AtomMax,
+    AtomOr,
 }
 
 pub data RVal {
@@ -320,6 +321,7 @@ def atomCode(op: AtomicOp): String = match op {
     AtomAdd -> "aadd",
     AtomMin -> "amin",
     AtomMax -> "amax",
+    AtomOr -> "aor",
 }
 
 def sigRVal(sb: StringBuf, rv: RVal): Void = match rv {
@@ -432,7 +434,7 @@ pub def builderFinish(b: KBuilder): KernelIR = {
         None -> vecNew(),
     };
     let sb = bufNew();
-    bufPushStr(sb, "v2|");
+    bufPushStr(sb, "v3|");
     bufPushStr(sb, match b.launchMode {
         LaunchElements -> "M:E|",
         LaunchBlocks(bs) -> "M:B" + intToStr(bs) + "|",

@@ -8,7 +8,7 @@
 use kernel.device.Device
 use kernel.edsl.{ExprI, ExprB, i32, eqI, modI, ifThen}
 use kernel.field.{
-    FieldElem, AoS, FieldI, field1DI, fieldZeroI, fieldGet1I, useFieldI, read1I, write1I,
+    FieldElem, AoS, FieldI, field1DI, fieldZeroI, fieldGet1I, useFieldI, read1I, write1I, atomicOr1I,
     StructField, structField1D, sfZero, sfGet1, StructHandle, HandleI, useStruct,
     read1, write1, atomicAdd1
 }
@@ -88,7 +88,7 @@ def sparseCellIdx(h: SparseHandle2D a, x: ExprI, y: ExprI): (ExprI, ExprI) = {
 }
 
 pub def sparseActivateBlock(h: SparseHandle2D a, bIdx: ExprI): Void =
-    write1I(h.maskH, bIdx, i32(1))
+    atomicOr1I(h.maskH, bIdx, i32(1))
 
 pub def sparseIsBlockActive(h: SparseHandle2D a, bIdx: ExprI): ExprB =
     eqI(read1I(h.maskH, bIdx), i32(1))

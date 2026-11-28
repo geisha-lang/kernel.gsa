@@ -11,14 +11,14 @@
 use std.generic
 use std.option.Option
 use kernel.device.{
-    Device, RawBuf, rawBufNew, rawBufNew16, rawBufFromExternal, rawBufZero,
+    Device, RawBuf, rawBufNew, rawBufNew16, rawBufFromExternal, rawBufFromExternalCuda, rawBufZero,
     rawBufGetF32, rawBufSetF32, rawBufGetI32, rawBufSetI32, rawBufGetU16, rawBufSetU16,
     floatToF16Bits, f16BitsToFloat, floatToBf16Bits, bf16BitsToFloat
 }
 use kernel.ir.{TyF32, TyI32, TyF16, TyBF16, activeBuilder, captureBufSlot}
 use kernel.edsl.{
     ExprF, ExprI, i32, bitAnd, bitOr, shlI,
-    bufReadF, bufWriteF, bufAtomicAddF, bufReadI, bufWriteI, bufAtomicAddI,
+    bufReadF, bufWriteF, bufAtomicAddF, bufReadI, bufWriteI, bufAtomicAddI, bufAtomicOrI,
     bufReadF16, bufWriteF16, bufReadBF16, bufWriteBF16
 }
 use kernel.linalg.{Vec2, Mat2, vec2, mat2}
@@ -152,6 +152,12 @@ pub def field1DFFromExternal(dev: Device, n: Int, cpuPtr: ForeignPtr, gpuOwner: 
 pub def field2DFFromExternal(dev: Device, nx: Int, ny: Int, cpuPtr: ForeignPtr, gpuOwner: Option ForeignPtr): FieldF =
     FieldF { buf: rawBufFromExternal(dev, nx * ny, cpuPtr, gpuOwner), dim0: nx, dim1: ny }
 
+pub def field1DFFromExternalCuda(devId: Int, n: Int, devPtrFp: ForeignPtr): FieldF =
+    FieldF { buf: rawBufFromExternalCuda(devId, n, 4, devPtrFp), dim0: n, dim1: 1 }
+
+pub def field2DFFromExternalCuda(devId: Int, nx: Int, ny: Int, devPtrFp: ForeignPtr): FieldF =
+    FieldF { buf: rawBufFromExternalCuda(devId, nx * ny, 4, devPtrFp), dim0: nx, dim1: ny }
+
 pub def fieldZeroF(f: FieldF): Void = rawBufZero(f.buf)
 pub def fieldGet1F(f: FieldF, i: Int): Float = rawBufGetF32(f.buf, i)
 pub def fieldSet1F(f: FieldF, i: Int, v: Float): Void = rawBufSetF32(f.buf, i, v)
@@ -212,8 +218,13 @@ pub data StructField a {
 pub def structField1D(dev: Device, layout: LayoutKind, n: Int, numCh: Int): StructField a =
     StructField { buf: rawBufNew(dev, n * numCh), layout: layout, dim0: n, dim1: 1, numCh: numCh }
 
-pub def structField2D(dev: Device, layout: LayoutKind, nx: Int, ny: Int, numCh: Int): StructField a =
-    StructField { buf: rawBufNew(dev, nx * ny * numCh), layout: layout, dim0: nx, dim1: ny, numCh: numCh }
+pub def structField2D(dev: Device, layout: LayoutKind, nx: Int, ny: Int, numCh: Int): StructField a = {
+    let capElems = match layout {
+        Morton -> if (nx > 0 && ny > 0) (morton2DHost(nx - 1, ny - 1) + 1) * numCh else numCh,
+        _ -> nx * ny * numCh,
+    };
+    StructField { buf: rawBufNew(dev, capElems), layout: layout, dim0: nx, dim1: ny, numCh: numCh }
+}
 
 def hostIdx1(sf: StructField a, elemIdx: Int, ch: Int): Int = match sf.layout {
     SoA -> ch * (sf.dim0 * sf.dim1) + elemIdx,
@@ -277,6 +288,7 @@ pub def atomicAdd2F(h: HandleF, x: ExprI, y: ExprI, v: ExprF): Void = bufAtomicA
 pub def read1I(h: HandleI, i: ExprI): ExprI = bufReadI(h.slot, i)
 pub def write1I(h: HandleI, i: ExprI, v: ExprI): Void = bufWriteI(h.slot, i, v)
 pub def atomicAdd1I(h: HandleI, i: ExprI, v: ExprI): Void = bufAtomicAddI(h.slot, i, v)
+pub def atomicOr1I(h: HandleI, i: ExprI, v: ExprI): Void = bufAtomicOrI(h.slot, i, v)
 
 def sfIdx1(h: StructHandle a, elemIdx: ExprI, ch: Int): ExprI = match h.layout {
     SoA -> (ch * h.count) + elemIdx,

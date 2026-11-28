@@ -3,7 +3,7 @@
 use std.generic
 use std.option.{Option, Some, None}
 use kernel.metal.{metalAvailable, metalAllocShared, metalSync}
-use kernel.cuda.{cudaAvailable, cudaSync, cudaAllocDevice, cudaCopyH2D, cudaCopyD2H}
+use kernel.cuda.{cudaAvailable, cudaSyncDev, cudaAllocDeviceOwned, cudaCopyH2DDev, cudaCopyD2HDev}
 
 extern noalloc "gc_foreign_ptr_get" def c_fp_raw_i64(fp: ForeignPtr): Int64
 
@@ -33,23 +33,55 @@ pub def floatToBf16Bits(v: Float): Int = {
 pub def bf16BitsToFloat(h: Int): Float =
     bitsToF32((h & 0xFFFF) << 16)
 
-// Portable IEEE-754 FP16 <-> Float conversion (handles normal, zero, subnormal)
+// Exact IEEE-754 binary16 <-> Float conversion (round-to-nearest-even, subnormals, Inf/NaN)
 pub def floatToF16Bits(v: Float): Int = {
     let bits = f32ToBits(v);
     let sign = (bits >>> 16) & 0x8000;
-    let exp = ((bits >>> 23) & 0xFF) - 127 + 15;
+    let exp = (bits >>> 23) & 0xFF;
     let mant = bits & 0x7FFFFF;
-    if (exp <= 0) sign
-    else if (exp >= 31) sign | 0x7C00
-    else sign | (exp << 10) | ((mant + 0x1000) >>> 13)
+    if (exp == 255) {
+        if (mant != 0) sign | 0x7C00 | (mant >>> 13) | 1
+        else sign | 0x7C00
+    } else {
+        let e = exp - 127 + 15;
+        if (e >= 31) sign | 0x7C00
+        else if (e <= 0) {
+            if (e < -10) sign
+            else {
+                let mm = mant | 0x800000;
+                let sh = 14 - e;
+                let hb = 1 << (sh - 1);
+                let rem = mm & ((1 << sh) - 1);
+                let r0 = mm >>> sh;
+                let r = if (rem > hb || (rem == hb && (r0 & 1) != 0)) r0 + 1 else r0;
+                sign | r
+            }
+        } else {
+            let rem = mant & 0x1FFF;
+            let r0 = mant >>> 13;
+            let r = if (rem > 0x1000 || (rem == 0x1000 && (r0 & 1) != 0)) r0 + 1 else r0;
+            sign | ((e << 10) + r)
+        }
+    }
 }
 
 pub def f16BitsToFloat(h: Int): Float = {
     let sign = (h & 0x8000) << 16;
     let exp = (h >>> 10) & 0x1F;
     let mant = h & 0x3FF;
-    if (exp == 0) bitsToF32(sign)
-    else if (exp == 31) bitsToF32(sign | 0x7F800000 | (mant << 13))
+    if (exp == 0) {
+        if (mant == 0) bitsToF32(sign)
+        else {
+            let m = cellNew(mant);
+            let ne = cellNew(113);
+            while ((cellGet(m) & 0x400) == 0) {
+                cellSet(m, cellGet(m) << 1);
+                cellSet(ne, cellGet(ne) - 1)
+            };
+            let normM = cellGet(m) & 0x3FF;
+            bitsToF32(sign | (cellGet(ne) << 23) | (normM << 13))
+        }
+    } else if (exp == 31) bitsToF32(sign | 0x7F800000 | (mant << 13))
     else bitsToF32(sign | ((exp + 112) << 23) | (mant << 13))
 }
 
@@ -76,7 +108,7 @@ pub def autoDevice(): Device =
 
 pub def syncDevice(dev: Device): Void = match dev {
     Metal(_) -> metalSync(),
-    Cuda(_) -> cudaSync(),
+    Cuda(id) -> cudaSyncDev(id),
     Cpu -> (),
 }
 
@@ -103,7 +135,10 @@ pub def rawBufNewBytes(dev: Device, len: Int, elemBytes: Int): RawBuf = {
             let (c, g) = metalAllocShared(nbytes);
             (c, g, intToI64(0))
         },
-        Cuda(_) -> (foreignPtrAlloc(nbytes), None, cudaAllocDevice(nbytes)),
+        Cuda(id) -> {
+            let (cuP, cuOwner) = cudaAllocDeviceOwned(id, nbytes);
+            (foreignPtrAlloc(nbytes), cuOwner, cuP)
+        },
         Cpu -> (foreignPtrAlloc(nbytes), None, intToI64(0)),
     };
     let buf = RawBuf {
@@ -126,32 +161,54 @@ pub def rawBufNew(dev: Device, len: Int): RawBuf =
 pub def rawBufNew16(dev: Device, len: Int): RawBuf =
     rawBufNewBytes(dev, len, 2)
 
-pub def rawBufFromExternal(dev: Device, len: Int, cpuPtr: ForeignPtr, gpuOwner: Option ForeignPtr): RawBuf = {
-    let cuPtr = match dev {
-        Cuda(_) -> c_fp_raw_i64(cpuPtr),
-        _ -> intToI64(0),
-    };
+// Wrap an external CUDA device buffer (e.g. from `tensor.gsa`'s `t.buf`), allocating a separate
+// host mirror so host accessors safely D2H instead of dereferencing a CUdeviceptr on CPU.
+pub def rawBufFromExternalCuda(devId: Int, len: Int, elemBytes: Int, devPtrFp: ForeignPtr): RawBuf = {
+    let n = if (len > 0) len else 1;
+    let nbytes = intToI64(n) * intToI64(elemBytes);
     RawBuf {
+        dev: Cuda(devId),
+        len: n,
+        elemBytes: elemBytes,
+        cpuPtr: foreignPtrAlloc(nbytes),
+        gpuOwner: Some(devPtrFp),
+        cudaDevPtr: c_fp_raw_i64(devPtrFp),
+        hostDirty: cellNew(false),
+        devDirty: cellNew(true),
+    }
+}
+
+pub def rawBufFromExternal(dev: Device, len: Int, cpuPtr: ForeignPtr, gpuOwner: Option ForeignPtr): RawBuf = match dev {
+    Cuda(id) -> rawBufFromExternalCuda(id, len, 4, cpuPtr),
+    _ -> RawBuf {
         dev: dev,
         len: len,
         elemBytes: 4,
         cpuPtr: cpuPtr,
         gpuOwner: gpuOwner,
-        cudaDevPtr: cuPtr,
+        cudaDevPtr: intToI64(0),
         hostDirty: cellNew(false),
         devDirty: cellNew(false),
-    }
+    },
 }
 
-pub def rawBufExport(buf: RawBuf): (Device, Int, ForeignPtr, Option ForeignPtr) =
+pub def rawBufExport(buf: RawBuf): (Device, Int, ForeignPtr, Option ForeignPtr) = {
+    rawBufSyncToHost(buf);
     (buf.dev, buf.len, buf.cpuPtr, buf.gpuOwner)
+}
+
+// Export the CUDA device pointer (flushing any pending host writes H2D first).
+pub def rawBufExportCuda(buf: RawBuf): Int64 = {
+    rawBufSyncToDevice(buf);
+    buf.cudaDevPtr
+}
 
 // Ensure device buffer reflects any pending host writes before CUDA kernel launch.
 pub def rawBufSyncToDevice(buf: RawBuf): Void = match buf.dev {
-    Cuda(_) -> {
+    Cuda(id) -> {
         if (cellGet(buf.hostDirty)) {
             let nbytes = intToI64(buf.len) * intToI64(buf.elemBytes);
-            cudaCopyH2D(buf.cudaDevPtr, buf.cpuPtr, nbytes);
+            cudaCopyH2DDev(id, buf.cudaDevPtr, buf.cpuPtr, nbytes);
             cellSet(buf.hostDirty, false)
         } else ();
         cellSet(buf.devDirty, true)
@@ -160,12 +217,12 @@ pub def rawBufSyncToDevice(buf: RawBuf): Void = match buf.dev {
 }
 
 // Ensure host buffer reflects any pending GPU writes before CPU reads/writes.
-def rawBufSyncToHost(buf: RawBuf): Void = match buf.dev {
+pub def rawBufSyncToHost(buf: RawBuf): Void = match buf.dev {
     Metal(_) -> metalSync(),
-    Cuda(_) -> if (cellGet(buf.devDirty)) {
-        cudaSync();
+    Cuda(id) -> if (cellGet(buf.devDirty)) {
+        cudaSyncDev(id);
         let nbytes = intToI64(buf.len) * intToI64(buf.elemBytes);
-        cudaCopyD2H(buf.cpuPtr, buf.cudaDevPtr, nbytes);
+        cudaCopyD2HDev(id, buf.cpuPtr, buf.cudaDevPtr, nbytes);
         cellSet(buf.devDirty, false)
     } else (),
     Cpu -> (),

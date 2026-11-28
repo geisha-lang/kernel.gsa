@@ -29,7 +29,9 @@ data MetalCtx {
     queue: Ptr,
     objcReleaseFn: Ptr,
     pendingCmd: Cell (Option Ptr),
+    lastCommitted: Cell (Option Ptr),
     keepAlive: Vec ForeignPtr,
+    committedKeepAlive: Vec ForeignPtr,
 }
 
 def gMetalCtx: Cell (Option MetalCtx) = cellNew(None)
@@ -55,7 +57,9 @@ def getMetalCtx(): Option MetalCtx =
                 queue: queue,
                 objcReleaseFn: relFn,
                 pendingCmd: cellNew(None),
+                lastCommitted: cellNew(None),
                 keepAlive: vecNew(),
+                committedKeepAlive: vecNew(),
             };
             cellSet(gMetalCtx, Some(ctx));
             c_pool_pop(pool);
@@ -67,6 +71,70 @@ pub def metalAvailable(): Bool = match getMetalCtx() {
     Some(_) -> true,
     None -> false,
 }
+
+// Expose raw MTLDevice / MTLCommandQueue handles so sibling libraries (e.g. tensor.gsa)
+// can share a single FIFO Metal command queue without CPU sync stalls.
+pub def metalRawDevice(): Ptr = match getMetalCtx() {
+    Some(ctx) -> ctx.device,
+    None -> ptrNull(),
+}
+
+pub def metalRawQueue(): Ptr = match getMetalCtx() {
+    Some(ctx) -> ctx.queue,
+    None -> ptrNull(),
+}
+
+pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void =
+    if (ptrIsNull(dev) || ptrIsNull(queue)) ()
+    else {
+        metalSync();
+        let relFn = c_dlsym(ptrNull(), "objc_release");
+        let _ = msg0(dev, c_sel("retain"));
+        let _ = msg0(queue, c_sel("retain"));
+        let ctx = MetalCtx {
+            device: dev,
+            queue: queue,
+            objcReleaseFn: relFn,
+            pendingCmd: cellNew(None),
+            lastCommitted: cellNew(None),
+            keepAlive: vecNew(),
+            committedKeepAlive: vecNew(),
+        };
+        cellSet(gMetalInited, true);
+        cellSet(gMetalCtx, Some(ctx))
+    }
+
+// Commit any pending Metal command buffer without blocking CPU (enables strict FIFO ordering
+// across libraries sharing the same MTLCommandQueue).
+pub def metalFlush(): Void = match getMetalCtx() {
+    None -> (),
+    Some(ctx) -> match cellGet(ctx.pendingCmd) {
+        None -> (),
+        Some(cb) -> {
+            let pool = c_pool_push();
+            match cellGet(ctx.lastCommitted) {
+                Some(oldCb) -> msg0_v(oldCb, c_sel("release")),
+                None -> (),
+            };
+            msg0_v(cb, c_sel("commit"));
+            cellSet(ctx.lastCommitted, Some(cb));
+            cellSet(ctx.pendingCmd, None);
+            let i = cellNew(0);
+            while (cellGet(i) < vecLen(ctx.keepAlive)) {
+                match vecGet(ctx.keepAlive, cellGet(i)) {
+                    Some(fp) -> vecPush(ctx.committedKeepAlive, fp),
+                    None -> (),
+                };
+                cellSet(i, cellGet(i) + 1)
+            };
+            vecClear(ctx.keepAlive);
+            c_pool_pop(pool)
+        },
+    },
+}
+
+pub def metalReleasePipeline(pso: Ptr): Void =
+    if (ptrIsNull(pso)) () else msg0_v(pso, c_sel("release"))
 
 def ensureCmdBuf(ctx: MetalCtx): Ptr = match cellGet(ctx.pendingCmd) {
     Some(cb) -> cb,
@@ -80,17 +148,19 @@ def ensureCmdBuf(ctx: MetalCtx): Ptr = match cellGet(ctx.pendingCmd) {
 
 pub def metalSync(): Void = match getMetalCtx() {
     None -> (),
-    Some(ctx) -> match cellGet(ctx.pendingCmd) {
-        None -> (),
-        Some(cb) -> {
-            let pool = c_pool_push();
-            msg0_v(cb, c_sel("commit"));
-            msg0_v(cb, c_sel("waitUntilCompleted"));
-            msg0_v(cb, c_sel("release"));
-            cellSet(ctx.pendingCmd, None);
-            vecClear(ctx.keepAlive);
-            c_pool_pop(pool)
-        },
+    Some(ctx) -> {
+        metalFlush();
+        match cellGet(ctx.lastCommitted) {
+            None -> (),
+            Some(cb) -> {
+                let pool = c_pool_push();
+                msg0_v(cb, c_sel("waitUntilCompleted"));
+                msg0_v(cb, c_sel("release"));
+                cellSet(ctx.lastCommitted, None);
+                vecClear(ctx.committedKeepAlive);
+                c_pool_pop(pool)
+            },
+        }
     },
 }
 
