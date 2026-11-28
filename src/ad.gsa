@@ -11,6 +11,7 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use kernel.device.f32ToBits
 use kernel.ir.{
     KernelIR, KBuilder, LaunchMode, LaunchElements,
     ScalarTy, TyF32, TyI32, TyBool,
@@ -19,7 +20,7 @@ use kernel.ir.{
     AtomicOp, AtomAdd,
     RVal, RvScalarF32, RvLitI32, RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf,
     Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SAtomic, SIf, SFor, SWhile,
-    addScalarF32, builderFinish
+    addScalarF32, builderNew, builderCurrentBlock, builderFinish
 }
 
 data AdCtx {
@@ -321,7 +322,7 @@ pub def buildBackwardIR(fwdBuilder: KBuilder, fwdIr: KernelIR): (KernelIR, Vec I
     };
     let pushConst = (v: Float) -> {
         let slot = vecLen(scBits);
-        vecPush(scBits, kernel.device.f32ToBits(v));
+        vecPush(scBits, f32ToBits(v));
         slot
     };
     let zeroSlot = pushConst(0.0);
@@ -350,7 +351,7 @@ pub def buildBackwardIR(fwdBuilder: KBuilder, fwdIr: KernelIR): (KernelIR, Vec I
     emitReverseBlock(bwdBody, ctx, fwdIr.body, zeroId);
 
     // Build a synthetic KBuilder to compute the canonical SHA-256 signature via `builderFinish`
-    let bwdBuilder = kernel.ir.builderNew(fwdIr.name + "_bwd", fwdIr.launchMode);
+    let bwdBuilder = builderNew(fwdIr.name + "_bwd", fwdIr.launchMode);
     let bi = cellNew(0);
     while (cellGet(bi) < nb) {
         match vecGet(fwdIr.bufTys, cellGet(bi)) {
@@ -375,7 +376,7 @@ pub def buildBackwardIR(fwdBuilder: KBuilder, fwdIr: KernelIR): (KernelIR, Vec I
         };
         cellSet(sj, cellGet(sj) + 1)
     };
-    let rootBlk = kernel.ir.builderCurrentBlock(bwdBuilder);
+    let rootBlk = builderCurrentBlock(bwdBuilder);
     let ki = cellNew(0);
     while (cellGet(ki) < vecLen(bwdBody)) {
         match vecGet(bwdBody, cellGet(ki)) {

@@ -1,0 +1,10 @@
+// Library root umbrella module (`kernel`).
+// Pulls in every submodule so `geisha check` typechecks the entire package.
+
+use kernel.device.{Device, Cpu, Metal, Cuda, autoDevice, syncDevice}
+use kernel.edsl.{ExprF, ExprI, ExprB, f32, i32, threadId, blockId, blockIdY, localId, warpReduceSum, warpReduceMax}
+use kernel.linalg.{Vec2, Mat2, Svd2, vec2, mat2, mat2Svd}
+use kernel.field.{LayoutKind, SoA, AoS, Morton, FieldElem, FieldF, FieldI, FieldF16, FieldBF16, StructField}
+use kernel.sparse.{SparseField2D, sparseField2D}
+use kernel.gui.{Canvas, canvasNew, canvasSavePpm}
+use kernel.run.{CompiledKernel, compileElements, compileTiled, compileTiled2D, compileWithGrad, dispatch, launchElements, launchTiled, launchTiled2D, sync}
