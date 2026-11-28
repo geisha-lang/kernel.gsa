@@ -7,17 +7,21 @@
 // 5. Full 2D Neo-Hookean MPM88 using plain ADTs (`Particle`, `GridCell`) & zero-trace hot-loop dispatch
 
 use std.generic
-use std.str.{intToStr, floatToStr}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, floatToStr, strContains}
 use std.vec.{Vec, vecNew, vecPush}
 use std.math.abs
-use kernel.device.{Device, Cpu, Metal, Cuda, RawBuf, rawBufNew, rawBufExport, rawBufGetF32, rawBufSetF32}
+use kernel.device.{
+    Device, Cpu, Metal, Cuda, RawBuf, rawBufNew, rawBufExport, rawBufGetF32, rawBufSetF32,
+    floatToF16Bits, f16BitsToFloat
+}
 use kernel.metal.metalAvailable
 use kernel.cuda.cudaAvailable
 use kernel.ir.{LaunchBlocks}
 use kernel.edsl.{
     ExprF, ExprI, f32, i32, paramI32, threadId, blockId, blockIdY, localId, gridDimY,
     warpReduceSum, warpReduceMax,
-    ltF, gtF, ltI, geI, eqI, modI, andB, selectF, kSin, kExp, kSqrt, kRsqrt, kLog, kFloor, kClampF, kMaxF, i2f, f2i,
+    ltF, gtF, ltI, geI, eqI, modI, andB, selectF, kSin, kExp, kSqrt, kRsqrt, kLog, kFloor, kClampF, kMaxF, kAtan2, i2f, f2i,
     varNewF, varGetF, varSetF, varAddF, varNewI, varGetI, varSetI,
     sharedNewF, sharedReadF, sharedWriteF, barrier,
     ifThen, ifThenElse, forRange, whileLoop
@@ -29,16 +33,16 @@ use kernel.field.{
     FieldI, field1DI, fieldZeroI, fieldGet1I, useFieldI, write1I, atomicAdd1I,
     FieldF16, field1DF16, fieldGet1F16, fieldSet1F16, useFieldF16, read1F16, write1F16,
     FieldBF16, field1DBF16, fieldGet1BF16, fieldSet1BF16, useFieldBF16, read1BF16, write1BF16,
-    StructField, structField1D, structField2D, sfGet1, sfSet1, useStruct,
+    StructField, structField1D, structField2D, sfGet1, sfSet1, sfGet2, sfSet2, useStruct,
     read1, write1, read2, write2, atomicAdd2
 }
 use kernel.sparse.{
     SparseField2D, sparseField2D, sparseClear, sparseActiveBlockCount, sparseGet2,
-    useSparse2D, sparseWrite2, sparseRead2, whenBlockActive
+    useSparse2D, sparseWrite2, sparseAtomicAdd2, sparseRead2, whenBlockActive
 }
 use kernel.gui.{Canvas, canvasNew, useCanvas, packRgb, canvasSetPx, canvasDrawDisk, canvasSavePpm}
 use kernel.run.{
-    compileElements, compileWithGrad, launchElements, launchTiled, launchTiled2D, dispatch, sync, traceToCudaSource,
+    compileElements, compileWithGrad, tryCompileWithGrad, launchElements, launchTiled, launchTiled2D, dispatch, sync, traceToCudaSource,
     totalCompileCount, totalCacheHits, totalTraceCount
 }
 
@@ -855,6 +859,186 @@ def testDlPrimitives(dev: Device, tag: String): Void = {
           approxEq(meanSq, 1.0, 2.0e-2))
 }
 
+def testAstraRegressions(dev: Device, tag: String): Void = {
+    // K1: Counted loop AD (both linear sum and nonlinear Horner recurrence)
+    let xL = field1DF(dev, 1);
+    let yL = field1DF(dev, 1);
+    let gxL = field1DF(dev, 1);
+    let gyL = field1DF(dev, 1);
+    fieldSet1F(xL, 0, 3.0);
+    fieldSet1F(gyL, 0, 1.0);
+    let gBufsL: Vec RawBuf = vecNew();
+    vecPush(gBufsL, gxL.buf);
+    vecPush(gBufsL, gyL.buf);
+    let (fwdL, bwdL) = compileWithGrad(dev, "ad_loop_linear", 1, gBufsL, () -> {
+        let hx = useFieldF(xL);
+        let hy = useFieldF(yL);
+        let i = threadId();
+        let x = read1F(hx, i);
+        let acc = varNewF(f32(0.0));
+        forRange(0, 2, (_) -> varAddF(acc, x));
+        write1F(hy, i, varGetF(acc))
+    });
+    dispatch(fwdL);
+    dispatch(bwdL);
+    sync(dev);
+    check(tag + " K1: loop linear AD (y=6, dx=2)",
+          approxEq(fieldGet1F(yL, 0), 6.0, 1.0e-4) && approxEq(fieldGet1F(gxL, 0), 2.0, 1.0e-4));
+
+    // Nonlinear loop: acc = 1; for 0..3: acc = acc * x + 1 => y = x^3 + x^2 + x + 1, dy/dx = 3x^2 + 2x + 1
+    // At x = 2: y = 15, dy/dx = 17
+    fieldSet1F(xL, 0, 2.0);
+    fieldZeroF(gxL);
+    fieldSet1F(gyL, 0, 1.0);
+    let (fwdNL, bwdNL) = compileWithGrad(dev, "ad_loop_nonlin", 1, gBufsL, () -> {
+        let hx = useFieldF(xL);
+        let hy = useFieldF(yL);
+        let i = threadId();
+        let x = read1F(hx, i);
+        let acc = varNewF(f32(1.0));
+        forRange(0, 3, (_) -> varSetF(acc, varGetF(acc) * x + 1.0));
+        write1F(hy, i, varGetF(acc))
+    });
+    dispatch(fwdNL);
+    dispatch(bwdNL);
+    sync(dev);
+    check(tag + " K1: loop nonlinear AD (y=15, dx=17)",
+          approxEq(fieldGet1F(yL, 0), 15.0, 1.0e-4) && approxEq(fieldGet1F(gxL, 0), 17.0, 1.0e-4));
+
+    // K1: atan2 AD & FP16 AD
+    let ay = field1DF(dev, 1);
+    let ax = field1DF(dev, 1);
+    let ao = field1DF(dev, 1);
+    let gay = field1DF(dev, 1);
+    let gax = field1DF(dev, 1);
+    let gao = field1DF(dev, 1);
+    fieldSet1F(ay, 0, 3.0);
+    fieldSet1F(ax, 0, 4.0);
+    fieldSet1F(gao, 0, 1.0);
+    let gBufsAt: Vec RawBuf = vecNew();
+    vecPush(gBufsAt, gay.buf);
+    vecPush(gBufsAt, gax.buf);
+    vecPush(gBufsAt, gao.buf);
+    let (fwdAt, bwdAt) = compileWithGrad(dev, "ad_atan2", 1, gBufsAt, () -> {
+        let hy = useFieldF(ay);
+        let hx = useFieldF(ax);
+        let ho = useFieldF(ao);
+        let i = threadId();
+        write1F(ho, i, kAtan2(read1F(hy, i), read1F(hx, i)))
+    });
+    dispatch(fwdAt);
+    dispatch(bwdAt);
+    sync(dev);
+    // d(atan2(3,4))/dy = 4/25 = 0.16, d/dx = -3/25 = -0.12
+    check(tag + " K1: atan2 AD (dy=0.16, dx=-0.12)",
+          approxEq(fieldGet1F(gay, 0), 0.16, 1.0e-4) && approxEq(fieldGet1F(gax, 0), -0.12, 1.0e-4));
+
+    // K1: Unsupported IR (whileLoop) rejected cleanly via tryCompileWithGrad
+    let rejRes = tryCompileWithGrad(dev, "ad_reject_while", 1, gBufsL, () -> {
+        let hx = useFieldF(xL);
+        let hy = useFieldF(yL);
+        let i = threadId();
+        let k = varNewI(i32(0));
+        whileLoop(() -> ltI(varGetI(k), i32(2)), () -> varSetI(k, varGetI(k) + i32(1)));
+        write1F(hy, i, read1F(hx, i))
+    });
+    let rejected = match rejRes { Err(_) -> true, Ok(_) -> false };
+    check(tag + " K1: tryCompileWithGrad rejects whileLoop", rejected);
+
+    // K2: Branch mutating local variable followed by nonlinear op
+    fieldSet1F(xL, 0, 3.0);
+    fieldZeroF(gxL);
+    fieldSet1F(gyL, 0, 1.0);
+    let (fwdIf, bwdIf) = compileWithGrad(dev, "ad_branch_mut", 1, gBufsL, () -> {
+        let hx = useFieldF(xL);
+        let hy = useFieldF(yL);
+        let i = threadId();
+        let x = read1F(hx, i);
+        let z = varNewF(x);
+        ifThen(gtF(x, f32(0.0)), () -> varSetF(z, x * 2.0));
+        let zv = varGetF(z);
+        write1F(hy, i, zv * zv)
+    });
+    dispatch(fwdIf);
+    dispatch(bwdIf);
+    sync(dev);
+    check(tag + " K2: branch local mutation AD (y=36, dx=24)",
+          approxEq(fieldGet1F(yL, 0), 36.0, 1.0e-4) && approxEq(fieldGet1F(gxL, 0), 24.0, 1.0e-4));
+
+    // K3: Overwritten buffer store does not leak final output gradient to dead store
+    fieldSet1F(xL, 0, 3.0);
+    fieldZeroF(gxL);
+    fieldSet1F(gyL, 0, 1.0);
+    let (fwdOv, bwdOv) = compileWithGrad(dev, "ad_overwrite", 1, gBufsL, () -> {
+        let hx = useFieldF(xL);
+        let hy = useFieldF(yL);
+        let i = threadId();
+        let x = read1F(hx, i);
+        write1F(hy, i, x);
+        write1F(hy, i, x * x)
+    });
+    dispatch(fwdOv);
+    dispatch(bwdOv);
+    sync(dev);
+    check(tag + " K3: overwritten store AD (y=9, dx=6)",
+          approxEq(fieldGet1F(yL, 0), 9.0, 1.0e-4) && approxEq(fieldGet1F(gxL, 0), 6.0, 1.0e-4));
+
+    // K4: Uniform `if` containing `barrier()` across lanes
+    let outBar = field1DF(dev, 4);
+    launchTiled(dev, "if_barrier_test", 1, 4, () -> {
+        let ho = useFieldF(outBar);
+        let sh = sharedNewF(4);
+        let lid = localId();
+        sharedWriteF(sh, lid, f32(0.0));
+        barrier();
+        ifThen(gtF(f32(1.0), f32(0.0)), () -> {
+            sharedWriteF(sh, lid, i2f(lid + i32(1)));
+            barrier();
+            let nxt = modI(lid + i32(1), i32(4));
+            write1F(ho, lid, sharedReadF(sh, nxt))
+        })
+    });
+    sync(dev);
+    check(tag + " K4: uniform if-block barrier (lane0 reads 2.0)",
+          approxEq(fieldGet1F(outBar, 0), 2.0, 1.0e-5) && approxEq(fieldGet1F(outBar, 3), 1.0, 1.0e-5));
+
+    // K6: Exact IEEE-754 FP16 rounding (1.9999 -> 2.0) and subnormals across host & kernel
+    let f16In = field1DF(dev, 2);
+    let f16Buf = field1DF16(dev, 2);
+    let f16Out = field1DF(dev, 2);
+    fieldSet1F(f16In, 0, 1.9999);
+    fieldSet1F(f16In, 1, 1.0e-5);
+    launchElements(dev, "f16_roundtrip_test", 2, () -> {
+        let hi = useFieldF(f16In);
+        let hm = useFieldF16(f16Buf);
+        let ho = useFieldF(f16Out);
+        let i = threadId();
+        write1F16(hm, i, read1F(hi, i));
+        write1F(ho, i, read1F16(hm, i))
+    });
+    sync(dev);
+    let h1999 = f16BitsToFloat(floatToF16Bits(1.9999));
+    let hSub = f16BitsToFloat(floatToF16Bits(1.0e-5));
+    check(tag + " K6: IEEE-754 FP16 rounding (1.9999->2.0, subnormal preserved)",
+          approxEq(h1999, 2.0, 1.0e-6) && approxEq(fieldGet1F(f16Out, 0), 2.0, 1.0e-6) &&
+          hSub > 9.0e-6 && fieldGet1F(f16Out, 1) > 9.0e-6);
+
+    // K7: Non-power-of-2 rectangular Morton 2D (2x3) capacity covers (0,2) and (1,2)
+    let mRect: StructField Vec2 = structField2D(dev, Morton, 2, 3, 2);
+    sfSet2(mRect, 0, 2, 0, 42.0);
+    sfSet2(mRect, 1, 2, 1, 99.0);
+    check(tag + " K7: Morton 2x3 rectangular capacity in-bounds",
+          approxEq(sfGet2(mRect, 0, 2, 0), 42.0, 1.0e-6) && approxEq(sfGet2(mRect, 1, 2, 1), 99.0, 1.0e-6));
+
+    // K9: Sparse atomicAdd emits atomicOr for mask activation in CUDA codegen
+    let spTmp: SparseField2D Vec2 = sparseField2D(Cpu, 2, 2, 4, 2);
+    let cuSpSrc = traceToCudaSource("sparse_atomic_check", LaunchBlocks(4), () -> {
+        let hs = useSparse2D(spTmp);
+        sparseAtomicAdd2(hs, localId(), i32(0), vec2(f32(1.0), f32(2.0)))
+    });
+    check(tag + " K9: sparseAtomicAdd2 emits atomicOr for block mask", strContains(cuSpSrc, "atomicOr("))
+}
+
 def main(): Void = {
     printLn("=== kernel.gsa M1 + M2 + M3 Test Suite ===");
     testCudaCodegen();
@@ -877,6 +1061,7 @@ def main(): Void = {
     testDiffPhysicsInverse(Cpu, "CPU");
     testCanvasRender(Cpu, "CPU");
     testDlPrimitives(Cpu, "CPU");
+    testAstraRegressions(Cpu, "CPU");
 
     if (metalAvailable()) {
         printLn("[Apple Metal GPU Backend (Zero-C)]");
@@ -899,7 +1084,8 @@ def main(): Void = {
         testAdGradcheck(gpu, "Metal");
         testDiffPhysicsInverse(gpu, "Metal");
         testCanvasRender(gpu, "Metal");
-        testDlPrimitives(gpu, "Metal")
+        testDlPrimitives(gpu, "Metal");
+        testAstraRegressions(gpu, "Metal")
     } else {
         printLn("[Metal not available on this host, skipping GPU checks]")
     };
@@ -922,7 +1108,9 @@ def main(): Void = {
         testBitmaskedSparse(cu, "CUDA");
         testAdGradcheck(cu, "CUDA");
         testDiffPhysicsInverse(cu, "CUDA");
-        testDlPrimitives(cu, "CUDA")
+        testCanvasRender(cu, "CUDA");
+        testDlPrimitives(cu, "CUDA");
+        testAstraRegressions(cu, "CUDA")
     } else {
         printLn("[CUDA not available on this host, skipping NVIDIA GPU checks]")
     };

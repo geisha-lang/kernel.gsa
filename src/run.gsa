@@ -2,19 +2,24 @@
 // Unified across Multi-Core Native CPU, Zero-C Apple Metal, and Zero-`nvcc` NVIDIA CUDA NVRTC!
 
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.result.{Result, Ok, Err}
+use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
+use std.str.intToStr
 use kernel.device.{Device, Cpu, Metal, Cuda, RawBuf, syncDevice, rawBufSyncToDevice}
-use kernel.metal.{metalCompileKernel, metalDispatch}
-use kernel.cuda.{cudaCompileKernel, cudaDispatch}
+use kernel.metal.{metalCompileKernel, metalDispatch, metalSync, metalReleasePipeline}
+use kernel.cuda.{cudaCompileKernelOwned, cudaDispatchDev, cudaSyncDev, cudaUnloadModule}
 use kernel.ir.{KernelIR, KBuilder, LaunchMode, LaunchElements, LaunchBlocks, builderNew, builderFinish, withActiveBuilder}
 use kernel.codegen_msl.emitMslKernel
 use kernel.codegen_cpu.{cpuCompileKernel, cpuDispatch, cpuCompileCount, cpuCacheHits}
 use kernel.codegen_cuda.emitCudaKernel
-use kernel.ad.buildBackwardIR
+use kernel.ad.{buildBackwardIR, checkDifferentiable}
 
-def gMslPipelines: StrMap Ptr = strMapNew()
-def gCudaKernels: StrMap Int64 = strMapNew()
+def gMslPipelines: Cell (StrMap Ptr) = cellNew(strMapNew())
+def gMslOwnedList: Vec Ptr = vecNew()
+def gCudaKernels: Cell (StrMap Int64) = cellNew(strMapNew())
+def gCudaOwnedMods: Vec (Int, Int64) = vecNew()
+def gCacheMaxEntries: Int = 512
 def gMslCompileCount: Cell Int = cellNew(0)
 def gMslCacheHits: Cell Int = cellNew(0)
 def gCudaCompileCount: Cell Int = cellNew(0)
@@ -44,41 +49,76 @@ pub data CompiledKernel {
     byGroups: Bool,
 }
 
-def getOrCompileMetal(ir: KernelIR): Ptr = match strMapGet(gMslPipelines, ir.signature) {
+pub def clearGpuKernelCaches(): Void = {
+    metalSync();
+    let mi = cellNew(0);
+    while (cellGet(mi) < vecLen(gMslOwnedList)) {
+        match vecGet(gMslOwnedList, cellGet(mi)) {
+            Some(pso) -> metalReleasePipeline(pso),
+            None -> (),
+        };
+        cellSet(mi, cellGet(mi) + 1)
+    };
+    vecClear(gMslOwnedList);
+    cellSet(gMslPipelines, strMapNew());
+
+    let ci = cellNew(0);
+    while (cellGet(ci) < vecLen(gCudaOwnedMods)) {
+        match vecGet(gCudaOwnedMods, cellGet(ci)) {
+            Some((devId, modH)) -> {
+                cudaSyncDev(devId);
+                cudaUnloadModule(devId, modH)
+            },
+            None -> (),
+        };
+        cellSet(ci, cellGet(ci) + 1)
+    };
+    vecClear(gCudaOwnedMods);
+    cellSet(gCudaKernels, strMapNew())
+}
+
+def getOrCompileMetal(ir: KernelIR): Ptr = match strMapGet(cellGet(gMslPipelines), ir.signature) {
     Some(pso) -> {
         cellSet(gMslCacheHits, cellGet(gMslCacheHits) + 1);
         pso
     },
     None -> {
+        if (vecLen(gMslOwnedList) >= gCacheMaxEntries) clearGpuKernelCaches() else ();
         let src = emitMslKernel(ir);
         let pso = metalCompileKernel(src, "k_main");
         if (!ptrIsNull(pso)) {
-            strMapInsert(gMslPipelines, ir.signature, pso);
+            strMapInsert(cellGet(gMslPipelines), ir.signature, pso);
+            vecPush(gMslOwnedList, pso);
             cellSet(gMslCompileCount, cellGet(gMslCompileCount) + 1)
         } else ();
         pso
     },
 }
 
-def getOrCompileCuda(ir: KernelIR): Int64 = match strMapGet(gCudaKernels, ir.signature) {
-    Some(cuFn) -> {
-        cellSet(gCudaCacheHits, cellGet(gCudaCacheHits) + 1);
-        cuFn
-    },
-    None -> {
-        let src = emitCudaKernel(ir);
-        let cuFn = cudaCompileKernel(src, "k_main");
-        if (cuFn != intToI64(0)) {
-            strMapInsert(gCudaKernels, ir.signature, cuFn);
-            cellSet(gCudaCompileCount, cellGet(gCudaCompileCount) + 1)
-        } else ();
-        cuFn
-    },
+def getOrCompileCuda(devId: Int, ir: KernelIR): Int64 = {
+    let key = intToStr(devId) + ":" + ir.signature;
+    match strMapGet(cellGet(gCudaKernels), key) {
+        Some(cuFn) -> {
+            cellSet(gCudaCacheHits, cellGet(gCudaCacheHits) + 1);
+            cuFn
+        },
+        None -> {
+            if (vecLen(gCudaOwnedMods) >= gCacheMaxEntries) clearGpuKernelCaches() else ();
+            let src = emitCudaKernel(ir);
+            let (modH, cuFn) = cudaCompileKernelOwned(devId, src, "k_main");
+            if (cuFn != intToI64(0)) {
+                strMapInsert(cellGet(gCudaKernels), key, cuFn);
+                vecPush(gCudaOwnedMods, (devId, modH));
+                cellSet(gCudaCompileCount, cellGet(gCudaCompileCount) + 1)
+            } else ();
+            cuFn
+        },
+    }
 }
 
 def compileHandlesForDevice(dev: Device, ir: KernelIR): (Ptr, Int64) = match dev {
     Metal(_) -> (getOrCompileMetal(ir), intToI64(0)),
-    Cuda(_) -> (ptrNull(), getOrCompileCuda(ir)),
+    Cuda(id) -> (ptrNull(), getOrCompileCuda(id, ir)),
     Cpu -> (cpuCompileKernel(ir), intToI64(0)),
 }
 
@@ -151,41 +191,62 @@ pub def compileTiled2D(dev: Device, name: String, nBlocksX: Int, nBlocksY: Int, 
     compileBuilt(dev, b, nBlocksX, nBlocksY, blockSize, true)
 }
 
+pub def tryCompileWithGrad(
+    dev: Device,
+    name: String,
+    count: Int,
+    gradBufs: Vec RawBuf,
+    buildFn: () -> Void
+): Result (CompiledKernel, CompiledKernel) String = {
+    cellSet(gTraceCount, cellGet(gTraceCount) + 1);
+    let b = builderNew(name, LaunchElements);
+    withActiveBuilder(b, buildFn);
+    let fwdIr = builderFinish(b);
+    match checkDifferentiable(fwdIr) {
+        Some(reason) -> Err(reason),
+        None -> {
+            let (fwdHandle, fwdCu) = compileHandlesForDevice(dev, fwdIr);
+            let fwdK = packCompiled(dev, fwdHandle, fwdCu, b.capturedBufs, b.scalarBits, count, 1, 256, false);
+
+            let (bwdIr, bwdSc) = buildBackwardIR(b, fwdIr);
+            let (bwdHandle, bwdCu) = compileHandlesForDevice(dev, bwdIr);
+            let allBwdBufs: Vec RawBuf = vecNew();
+            let i = cellNew(0);
+            while (cellGet(i) < vecLen(b.capturedBufs)) {
+                match vecGet(b.capturedBufs, cellGet(i)) {
+                    Some(rb) -> vecPush(allBwdBufs, rb),
+                    None -> (),
+                };
+                cellSet(i, cellGet(i) + 1)
+            };
+            let j = cellNew(0);
+            while (cellGet(j) < vecLen(gradBufs)) {
+                match vecGet(gradBufs, cellGet(j)) {
+                    Some(rb) -> vecPush(allBwdBufs, rb),
+                    None -> (),
+                };
+                cellSet(j, cellGet(j) + 1)
+            };
+            let bwdK = packCompiled(dev, bwdHandle, bwdCu, allBwdBufs, bwdSc, count, 1, 256, false);
+            Ok((fwdK, bwdK))
+        },
+    }
+}
+
 pub def compileWithGrad(
     dev: Device,
     name: String,
     count: Int,
     gradBufs: Vec RawBuf,
     buildFn: () -> Void
-): (CompiledKernel, CompiledKernel) = {
-    cellSet(gTraceCount, cellGet(gTraceCount) + 1);
-    let b = builderNew(name, LaunchElements);
-    withActiveBuilder(b, buildFn);
-    let fwdIr = builderFinish(b);
-    let (fwdHandle, fwdCu) = compileHandlesForDevice(dev, fwdIr);
-    let fwdK = packCompiled(dev, fwdHandle, fwdCu, b.capturedBufs, b.scalarBits, count, 1, 256, false);
-
-    let (bwdIr, bwdSc) = buildBackwardIR(b, fwdIr);
-    let (bwdHandle, bwdCu) = compileHandlesForDevice(dev, bwdIr);
-    let allBwdBufs: Vec RawBuf = vecNew();
-    let i = cellNew(0);
-    while (cellGet(i) < vecLen(b.capturedBufs)) {
-        match vecGet(b.capturedBufs, cellGet(i)) {
-            Some(rb) -> vecPush(allBwdBufs, rb),
-            None -> (),
-        };
-        cellSet(i, cellGet(i) + 1)
-    };
-    let j = cellNew(0);
-    while (cellGet(j) < vecLen(gradBufs)) {
-        match vecGet(gradBufs, cellGet(j)) {
-            Some(rb) -> vecPush(allBwdBufs, rb),
-            None -> (),
-        };
-        cellSet(j, cellGet(j) + 1)
-    };
-    let bwdK = packCompiled(dev, bwdHandle, bwdCu, allBwdBufs, bwdSc, count, 1, 256, false);
-    (fwdK, bwdK)
+): (CompiledKernel, CompiledKernel) = match tryCompileWithGrad(dev, name, count, gradBufs, buildFn) {
+    Ok(pair) -> pair,
+    Err(reason) -> {
+        printLn("[kernel.ad] FATAL: cannot differentiate kernel '" + name + "': " + reason);
+        sys.proc.exit(1);
+        let empty = packCompiled(dev, ptrNull(), intToI64(0), vecNew(), vecNew(), 0, 1, 1, false);
+        (empty, empty)
+    },
 }
 
 pub def traceToCudaSource(name: String, mode: LaunchMode, buildFn: () -> Void): String = {
@@ -196,7 +257,7 @@ pub def traceToCudaSource(name: String, mode: LaunchMode, buildFn: () -> Void): 
 
 pub def dispatch(k: CompiledKernel): Void = match k.dev {
     Metal(_) -> metalDispatch(k.handle, k.gpuBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups),
-    Cuda(_) -> {
+    Cuda(id) -> {
         let i = cellNew(0);
         let n = vecLen(k.rawBufs);
         while (cellGet(i) < n) {
@@ -206,7 +267,7 @@ pub def dispatch(k: CompiledKernel): Void = match k.dev {
             };
             cellSet(i, cellGet(i) + 1)
         };
-        cudaDispatch(k.cudaFn, k.cudaBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups)
+        cudaDispatchDev(id, k.cudaFn, k.cudaBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups)
     },
     Cpu -> cpuDispatch(k.handle, k.cpuBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups),
 }
