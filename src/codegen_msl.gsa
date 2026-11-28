@@ -19,7 +19,9 @@ use kernel.ir.{
     Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier
 }
 
-def mslTy(ty: ScalarTy): String = match ty {
+verified def mslTy(ty: ScalarTy): String
+    ensures r -> strLen(r) >= 1
+= match ty {
     TyF32 -> "float",
     TyI32 -> "int",
     TyBool -> "bool",
@@ -27,7 +29,7 @@ def mslTy(ty: ScalarTy): String = match ty {
     TyBF16 -> "ushort",
 }
 
-def pushIndent(sb: StringBuf, depth: Int): Void = {
+verified def pushIndent(sb: StringBuf, depth: Int): Void = {
     let i = cellNew(0);
     while (cellGet(i) < depth) {
         bufPushStr(sb, "  ");
@@ -35,7 +37,7 @@ def pushIndent(sb: StringBuf, depth: Int): Void = {
     }
 }
 
-def emitMslRVal(sb: StringBuf, rv: RVal): Void = match rv {
+verified def emitMslRVal(sb: StringBuf, rv: RVal): Void = match rv {
     RvScalarF32(s) -> { bufPushStr(sb, "as_type<float>(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
     RvScalarI32(s) -> { bufPushStr(sb, "as_type<int>(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
     RvLitI32(v) -> bufPushStr(sb, intToStr(v)),
@@ -127,7 +129,7 @@ def emitMslRVal(sb: StringBuf, rv: RVal): Void = match rv {
     },
 }
 
-def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
+verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
     let n = vecLen(stmts);
     let i = cellNew(0);
     while (cellGet(i) < n) {
@@ -242,7 +244,7 @@ def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
     }
 }
 
-pub def emitMslKernel(ir: KernelIR): String = {
+pub verified def emitMslKernel(ir: KernelIR): String = {
     let sb = bufNew();
     bufPushStr(sb, "#include <metal_stdlib>\nusing namespace metal;\n");
     bufPushStr(sb, "static inline void gs_atomic_add_f32(device float* ptr, float val) {\n");

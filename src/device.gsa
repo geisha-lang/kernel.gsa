@@ -23,18 +23,18 @@ pub def bitsToF32(bits: Int): Float =
     })
 
 // Portable BF16 <-> Float conversion (round-to-nearest-even truncation of f32 upper 16 bits)
-pub def floatToBf16Bits(v: Float): Int = {
+pub verified def floatToBf16Bits(v: Float): Int = {
     let bits = f32ToBits(v);
     let lsb = (bits >>> 16) & 1;
     let rounded = bits + 0x7FFF + lsb;
     (rounded >>> 16) & 0xFFFF
 }
 
-pub def bf16BitsToFloat(h: Int): Float =
+pub verified def bf16BitsToFloat(h: Int): Float =
     bitsToF32((h & 0xFFFF) << 16)
 
 // Exact IEEE-754 binary16 <-> Float conversion (round-to-nearest-even, subnormals, Inf/NaN)
-pub def floatToF16Bits(v: Float): Int = {
+pub verified def floatToF16Bits(v: Float): Int = {
     let bits = f32ToBits(v);
     let sign = (bits >>> 16) & 0x8000;
     let exp = (bits >>> 23) & 0xFF;
@@ -65,7 +65,7 @@ pub def floatToF16Bits(v: Float): Int = {
     }
 }
 
-pub def f16BitsToFloat(h: Int): Float = {
+pub verified def f16BitsToFloat(h: Int): Float = {
     let sign = (h & 0x8000) << 16;
     let exp = (h >>> 10) & 0x1F;
     let mant = h & 0x3FF;
@@ -91,12 +91,24 @@ pub data Device : Eq {
     Cuda(Int),
 }
 
-pub def isMetal(dev: Device): Bool = match dev {
+pub verified def safeBufCount(len: Int): Int
+    ensures r -> r >= 1 && (len > 0 ==> r == len)
+= if (len > 0) len else 1
+
+pub verified def calcNumBlocks(total: Int, blockSize: Int): Int
+    ensures r -> ((total <= 0 || blockSize <= 0) ==> r == 0) && ((total > 0 && blockSize > 0) ==> r >= 1)
+= if (total <= 0 || blockSize <= 0) 0 else (total - 1) / blockSize + 1
+
+pub verified def isMetal(dev: Device): Bool
+    ensures r -> r <==> match dev { Metal(_) -> true, _ -> false }
+= match dev {
     Metal(_) -> true,
     _ -> false,
 }
 
-pub def isCuda(dev: Device): Bool = match dev {
+pub verified def isCuda(dev: Device): Bool
+    ensures r -> r <==> match dev { Cuda(_) -> true, _ -> false }
+= match dev {
     Cuda(_) -> true,
     _ -> false,
 }

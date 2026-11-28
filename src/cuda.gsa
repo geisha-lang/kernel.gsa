@@ -370,7 +370,7 @@ pub def cudaDispatchDev(
     byGroups: Bool
 ): Void = match getCudaCtxFor(devId) {
     None -> (),
-    Some(ctx) -> if (cuFn == intToI64(0) || gridX <= 0 || gridY <= 0) () else {
+    Some(ctx) -> if (cuFn == intToI64(0) || gridX <= 0 || gridY <= 0 || blockSize <= 0) () else {
         let nBufs = vecLen(devBufs);
         let nSc = vecLen(scalarBits);
         let scBytes = intToI64(if (nSc > 0) nSc * 4 else 4);
@@ -430,7 +430,7 @@ pub def cudaDispatchDev(
                 scopedPtrWriteI64Le(pSp, intToI64((nBufs + 2) * 8), valsBase + gyOff);
                 scopedPtrWriteI64Le(pSp, intToI64((nBufs + 3) * 8), valsBase + bsOff);
 
-                let numBlocksX = if (byGroups) gridX else (gridX + blockSize - 1) / blockSize;
+                let numBlocksX = if (byGroups) gridX else if (blockSize > 0) (gridX - 1) / blockSize + 1 else 0;
                 let rc = cu_launch_kernel(
                     ctx.libs.cuLaunch, cuFn,
                     numBlocksX, gridY, 1,

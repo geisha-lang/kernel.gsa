@@ -13,7 +13,7 @@ use std.vec.{Vec, vecNew, vecPush}
 use std.math.abs
 use kernel.device.{
     Device, Cpu, Metal, Cuda, RawBuf, rawBufNew, rawBufExport, rawBufGetF32, rawBufSetF32,
-    floatToF16Bits, f16BitsToFloat
+    floatToF16Bits, f16BitsToFloat, safeBufCount, calcNumBlocks, isMetal, isCuda
 }
 use kernel.metal.metalAvailable
 use kernel.cuda.cudaAvailable
@@ -28,7 +28,7 @@ use kernel.edsl.{
 }
 use kernel.linalg.{Vec2, Mat2, vec2, vec2Zero, mat2, mat2Identity, mat2Det, mat2InvT, mat2Transpose, outer2}
 use kernel.field.{
-    LayoutKind, SoA, AoS, Morton, FieldElem,
+    LayoutKind, SoA, AoS, Morton, FieldElem, morton2DHost,
     FieldF, field1DF, field1DFFromExternal, fieldZeroF, fieldGet1F, fieldSet1F, useFieldF, read1F, write1F, atomicAdd1F,
     FieldI, field1DI, fieldZeroI, fieldGet1I, useFieldI, write1I, atomicAdd1I,
     FieldF16, field1DF16, fieldGet1F16, fieldSet1F16, useFieldF16, read1F16, write1F16,
@@ -1114,6 +1114,20 @@ def main(): Void = {
     } else {
         printLn("[CUDA not available on this host, skipping NVIDIA GPU checks]")
     };
+
+    // Contract & grid-blocking regressions
+    check("Contract calcNumBlocks positive & zero/neg guards",
+          calcNumBlocks(1000, 256) == 4 && calcNumBlocks(256, 256) == 1 &&
+          calcNumBlocks(0, 256) == 0 && calcNumBlocks(100, 0) == 0 && calcNumBlocks(100, -4) == 0);
+    check("Contract safeBufCount & morton2DHost non-neg",
+          safeBufCount(0) == 1 && safeBufCount(-5) == 1 && safeBufCount(16) == 16 &&
+          morton2DHost(0, 0) == 0 && morton2DHost(1, 0) == 1 && morton2DHost(0, 1) == 2 &&
+          morton2DHost(3, 3) == 15 && morton2DHost(1024, 1024) >= 0);
+    check("Contract device predicates",
+          !isMetal(Cpu) && !isCuda(Cpu) && isMetal(Metal(0)) && isCuda(Cuda(0)));
+    let zeroBlockSf: SparseField2D GridCell = sparseField2D(Cpu, 2, 2, 0, 3);
+    check("Contract sparseGet2 blockSz<=0 div_by_zero guard",
+          approxEq(sparseGet2(zeroBlockSf, 0, 0, 0), 0.0, 1.0e-5));
 
     printLn("Stats: traces=" + intToStr(totalTraceCount()) + ", compiles=" + intToStr(totalCompileCount()) + ", cacheHits=" + intToStr(totalCacheHits()));
     if (cellGet(gFailed) > 0) {
