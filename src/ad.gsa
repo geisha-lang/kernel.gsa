@@ -42,14 +42,16 @@ data AdCtx {
     epsSlot: Int,
 }
 
-def isFloatStorageTy(ty: ScalarTy): Bool = match ty {
+verified def isFloatStorageTy(ty: ScalarTy): Bool
+    ensures r -> r <==> match ty { TyF32 -> true, TyF16 -> true, TyBF16 -> true, _ -> false }
+= match ty {
     TyF32 -> true,
     TyF16 -> true,
     TyBF16 -> true,
     _ -> false,
 }
 
-def vecContainsInt(xs: Vec Int, target: Int): Bool = {
+verified def vecContainsInt(xs: Vec Int, target: Int): Bool = {
     let found = cellNew(false);
     let i = cellNew(0);
     while (cellGet(i) < vecLen(xs) && !cellGet(found)) {
@@ -62,14 +64,14 @@ def vecContainsInt(xs: Vec Int, target: Int): Bool = {
     cellGet(found)
 }
 
-def pushUniqueInt(xs: Vec Int, v: Int): Void =
+verified def pushUniqueInt(xs: Vec Int, v: Int): Void =
     if (vecContainsInt(xs, v)) () else vecPush(xs, v)
 
 // ============================================================================
 // Differentiability Verifier (fail loud instead of silent wrong gradients!)
 // ============================================================================
 
-def checkStmtsDiff(stmts: Vec Stmt, readSlots: Vec Int, storeSlots: Vec Int): Option String = {
+verified def checkStmtsDiff(stmts: Vec Stmt, readSlots: Vec Int, storeSlots: Vec Int): Option String = {
     let err: Cell (Option String) = cellNew(None);
     let n = vecLen(stmts);
     let i = cellNew(0);
@@ -128,7 +130,7 @@ def checkStmtsDiff(stmts: Vec Stmt, readSlots: Vec Int, storeSlots: Vec Int): Op
 }
 
 // Returns `None` if `ir` is sound for reverse-mode AD, or `Some(reason)` if unsupported.
-pub def checkDifferentiable(ir: KernelIR): Option String = {
+pub verified def checkDifferentiable(ir: KernelIR): Option String = {
     let readSlots: Vec Int = vecNew();
     let storeSlots: Vec Int = vecNew();
     match checkStmtsDiff(ir.body, readSlots, storeSlots) {
@@ -155,7 +157,7 @@ pub def checkDifferentiable(ir: KernelIR): Option String = {
 // IR Analysis Helpers
 // ============================================================================
 
-def maxSsaIdInStmts(stmts: Vec Stmt, cur: Int): Int = {
+verified def maxSsaIdInStmts(stmts: Vec Stmt, cur: Int): Int = {
     let best = cellNew(cur);
     let n = vecLen(stmts);
     let i = cellNew(0);
@@ -181,7 +183,7 @@ def maxSsaIdInStmts(stmts: Vec Stmt, cur: Int): Int = {
     cellGet(best)
 }
 
-def maxVarIdInStmts(stmts: Vec Stmt, cur: Int): Int = {
+verified def maxVarIdInStmts(stmts: Vec Stmt, cur: Int): Int = {
     let best = cellNew(cur);
     let n = vecLen(stmts);
     let i = cellNew(0);
@@ -210,7 +212,7 @@ def maxVarIdInStmts(stmts: Vec Stmt, cur: Int): Int = {
     cellGet(best)
 }
 
-def recordVarTys(stmts: Vec Stmt, varTys: Vec ScalarTy): Void = {
+verified def recordVarTys(stmts: Vec Stmt, varTys: Vec ScalarTy): Void = {
     let n = vecLen(stmts);
     let i = cellNew(0);
     while (cellGet(i) < n) {
@@ -232,7 +234,7 @@ def recordVarTys(stmts: Vec Stmt, varTys: Vec ScalarTy): Void = {
     }
 }
 
-def collectMutatedAndDeclared(stmts: Vec Stmt, mutated: Vec Int, declared: Vec Int): Void = {
+verified def collectMutatedAndDeclared(stmts: Vec Stmt, mutated: Vec Int, declared: Vec Int): Void = {
     let n = vecLen(stmts);
     let i = cellNew(0);
     while (cellGet(i) < n) {
@@ -256,7 +258,7 @@ def collectMutatedAndDeclared(stmts: Vec Stmt, mutated: Vec Int, declared: Vec I
     }
 }
 
-def outerMutatedLocals(stmts: Vec Stmt): Vec Int = {
+verified def outerMutatedLocals(stmts: Vec Stmt): Vec Int = {
     let mut: Vec Int = vecNew();
     let decl: Vec Int = vecNew();
     collectMutatedAndDeclared(stmts, mut, decl);
@@ -272,7 +274,7 @@ def outerMutatedLocals(stmts: Vec Stmt): Vec Int = {
     res
 }
 
-def outerMutatedLocals2(a: Vec Stmt, b: Vec Stmt): Vec Int = {
+verified def outerMutatedLocals2(a: Vec Stmt, b: Vec Stmt): Vec Int = {
     let ma = outerMutatedLocals(a);
     let mb = outerMutatedLocals(b);
     let i = cellNew(0);
@@ -286,32 +288,32 @@ def outerMutatedLocals2(a: Vec Stmt, b: Vec Stmt): Vec Int = {
     ma
 }
 
-def freshId(ctx: AdCtx): Int = {
+verified def freshId(ctx: AdCtx): Int = {
     let id = cellGet(ctx.nextId);
     cellSet(ctx.nextId, id + 1);
     id
 }
 
-def freshVar(ctx: AdCtx): Int = {
+verified def freshVar(ctx: AdCtx): Int = {
     let vid = cellGet(ctx.nextVar);
     cellSet(ctx.nextVar, vid + 1);
     vid
 }
 
-def pushLet(out: Vec Stmt, ctx: AdCtx, ty: ScalarTy, rv: RVal): Int = {
+verified def pushLet(out: Vec Stmt, ctx: AdCtx, ty: ScalarTy, rv: RVal): Int = {
     let id = freshId(ctx);
     vecPush(out, SLet(id, ty, rv));
     id
 }
 
-def addAdj(out: Vec Stmt, ctx: AdCtx, targetSsaId: Int, deltaId: Int): Void = {
+verified def addAdj(out: Vec Stmt, ctx: AdCtx, targetSsaId: Int, deltaId: Int): Void = {
     let avid = ctx.adjVarBase + targetSsaId;
     let cur = pushLet(out, ctx, TyF32, RvLoadLocal(avid));
     let sum = pushLet(out, ctx, TyF32, RvBinary(OpAdd, cur, deltaId));
     vecPush(out, SStoreLocal(avid, sum))
 }
 
-def addLocalAdj(out: Vec Stmt, ctx: AdCtx, targetVarId: Int, deltaId: Int): Void = {
+verified def addLocalAdj(out: Vec Stmt, ctx: AdCtx, targetVarId: Int, deltaId: Int): Void = {
     let avid = ctx.localAdjBase + targetVarId;
     let cur = pushLet(out, ctx, TyF32, RvLoadLocal(avid));
     let sum = pushLet(out, ctx, TyF32, RvBinary(OpAdd, cur, deltaId));
@@ -319,7 +321,7 @@ def addLocalAdj(out: Vec Stmt, ctx: AdCtx, targetVarId: Int, deltaId: Int): Void
 }
 
 // Declare zero-initialized adjoint accumulators for all f32 SSA values and locals inside `stmts`.
-def initAdjointsInBlock(out: Vec Stmt, ctx: AdCtx, stmts: Vec Stmt, zeroId: Int): Void = {
+verified def initAdjointsInBlock(out: Vec Stmt, ctx: AdCtx, stmts: Vec Stmt, zeroId: Int): Void = {
     let n = vecLen(stmts);
     let i = cellNew(0);
     while (cellGet(i) < n) {
@@ -336,7 +338,7 @@ def initAdjointsInBlock(out: Vec Stmt, ctx: AdCtx, stmts: Vec Stmt, zeroId: Int)
 }
 
 // Pure forward primal replay of a block (drops global writes/atomics, preserves control flow & locals).
-def replayPrimalOnly(stmts: Vec Stmt): Vec Stmt = {
+verified def replayPrimalOnly(stmts: Vec Stmt): Vec Stmt = {
     let out: Vec Stmt = vecNew();
     let n = vecLen(stmts);
     let i = cellNew(0);
@@ -357,7 +359,7 @@ def replayPrimalOnly(stmts: Vec Stmt): Vec Stmt = {
     out
 }
 
-def snapshotLocals(out: Vec Stmt, ctx: AdCtx, vids: Vec Int): Vec (Int, Int) = {
+verified def snapshotLocals(out: Vec Stmt, ctx: AdCtx, vids: Vec Int): Vec (Int, Int) = {
     let snaps: Vec (Int, Int) = vecNew();
     let i = cellNew(0);
     while (cellGet(i) < vecLen(vids)) {
@@ -377,7 +379,7 @@ def snapshotLocals(out: Vec Stmt, ctx: AdCtx, vids: Vec Int): Vec (Int, Int) = {
     snaps
 }
 
-def restoreLocals(out: Vec Stmt, snaps: Vec (Int, Int)): Void = {
+verified def restoreLocals(out: Vec Stmt, snaps: Vec (Int, Int)): Void = {
     let i = cellNew(0);
     while (cellGet(i) < vecLen(snaps)) {
         match vecGet(snaps, cellGet(i)) {
@@ -389,7 +391,7 @@ def restoreLocals(out: Vec Stmt, snaps: Vec (Int, Int)): Void = {
 }
 
 // Emit forward primal replay (with pre-branch/pre-loop local snapshots) followed by reverse adjoint pass.
-def emitForwardAndReverse(out: Vec Stmt, ctx: AdCtx, stmts: Vec Stmt, zeroId: Int): Void = {
+verified def emitForwardAndReverse(out: Vec Stmt, ctx: AdCtx, stmts: Vec Stmt, zeroId: Int): Void = {
     let n = vecLen(stmts);
     let stmtSnaps: Vec (Vec (Int, Int)) = vecNew();
 
@@ -654,7 +656,7 @@ def emitForwardAndReverse(out: Vec Stmt, ctx: AdCtx, stmts: Vec Stmt, zeroId: In
 // Buffer layout of the generated backward kernel:
 //   slots 0 .. nb-1     : original forward buffers (read-only primal replay)
 //   slots nb .. 2*nb-1  : corresponding FP32 gradient buffers (in/out via load + atomicAdd)
-pub def buildBackwardIR(fwdBuilder: KBuilder, fwdIr: KernelIR): (KernelIR, Vec Int) = {
+pub verified def buildBackwardIR(fwdBuilder: KBuilder, fwdIr: KernelIR): (KernelIR, Vec Int) = {
     let nb = vecLen(fwdIr.bufTys);
     let maxSsa = maxSsaIdInStmts(fwdIr.body, 0);
     let maxVar = maxVarIdInStmts(fwdIr.body, 0);

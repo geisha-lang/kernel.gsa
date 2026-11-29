@@ -122,7 +122,7 @@ def compileHandlesForDevice(dev: Device, ir: KernelIR): (Ptr, Int64) = match dev
     Cpu -> (cpuCompileKernel(ir), intToI64(0)),
 }
 
-def packCompiled(
+verified def packCompiled(
     dev: Device,
     handle: Ptr,
     cudaFn: Int64,

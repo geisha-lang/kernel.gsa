@@ -8,6 +8,7 @@ use std.vec.{Vec, vecLen, vecGet}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
 use std.str.intToStr
 use sys.ffi.{dlOpen, dlSym}
+use kernel.grid.{safeBufCount, calcNumBlocks}
 
 extern noalloc "gc_foreign_ptr_get" def cu_fp_raw_i64(fp: ForeignPtr): Int64
 extern noalloc "memmove" def c_u64_to_ptr(dst: Int64, src: ScopedPtr, n: Int64): Ptr
@@ -370,10 +371,12 @@ pub def cudaDispatchDev(
     byGroups: Bool
 ): Void = match getCudaCtxFor(devId) {
     None -> (),
-    Some(ctx) -> if (cuFn == intToI64(0) || gridX <= 0 || gridY <= 0) () else {
+    Some(ctx) -> {
+        let numBlocksX = if (byGroups) gridX else calcNumBlocks(gridX, blockSize);
+        if (cuFn == intToI64(0) || numBlocksX <= 0 || gridY <= 0 || blockSize <= 0) () else {
         let nBufs = vecLen(devBufs);
         let nSc = vecLen(scalarBits);
-        let scBytes = intToI64(if (nSc > 0) nSc * 4 else 4);
+        let scBytes = intToI64(safeBufCount(nSc) * 4);
         let scDev = ensureScalarDevBuf(ctx, scBytes);
 
         let scHost = foreignPtrAlloc(scBytes);
@@ -430,7 +433,6 @@ pub def cudaDispatchDev(
                 scopedPtrWriteI64Le(pSp, intToI64((nBufs + 2) * 8), valsBase + gyOff);
                 scopedPtrWriteI64Le(pSp, intToI64((nBufs + 3) * 8), valsBase + bsOff);
 
-                let numBlocksX = if (byGroups) gridX else (gridX + blockSize - 1) / blockSize;
                 let rc = cu_launch_kernel(
                     ctx.libs.cuLaunch, cuFn,
                     numBlocksX, gridY, 1,
@@ -442,6 +444,7 @@ pub def cudaDispatchDev(
         );
         let _ = cu_fp_raw_i64(valsFp);
         ()
+        }
     },
 }
 

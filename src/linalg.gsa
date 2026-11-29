@@ -8,9 +8,9 @@ pub data Vec2 {
     y: ExprF,
 }
 
-pub def vec2(x: ExprF, y: ExprF): Vec2 = Vec2 { x: x, y: y }
-pub def vec2Zero(): Vec2 = Vec2 { x: f32(0.0), y: f32(0.0) }
-pub def vec2Splat(v: ExprF): Vec2 = Vec2 { x: v, y: v }
+pub verified def vec2(x: ExprF, y: ExprF): Vec2 = Vec2 { x: x, y: y }
+pub verified def vec2Zero(): Vec2 = Vec2 { x: f32(0.0), y: f32(0.0) }
+pub verified def vec2Splat(v: ExprF): Vec2 = Vec2 { x: v, y: v }
 
 pub instance Add Vec2 Vec2 Vec2 {
     def (+)(a: Vec2, c: Vec2): Vec2 = Vec2 { x: a.x + c.x, y: a.y + c.y }
@@ -37,21 +37,21 @@ pub instance Neg Vec2 {
     def neg(v: Vec2): Vec2 = Vec2 { x: -v.x, y: -v.y }
 }
 
-pub def dot2(a: Vec2, c: Vec2): ExprF = a.x * c.x + a.y * c.y
-pub def norm2(v: Vec2): ExprF = kSqrt(dot2(v, v))
+pub verified def dot2(a: Vec2, c: Vec2): ExprF = a.x * c.x + a.y * c.y
+pub verified def norm2(v: Vec2): ExprF = kSqrt(dot2(v, v))
 
 pub data Mat2 {
     m00: ExprF, m01: ExprF,
     m10: ExprF, m11: ExprF,
 }
 
-pub def mat2(m00: ExprF, m01: ExprF, m10: ExprF, m11: ExprF): Mat2 =
+pub verified def mat2(m00: ExprF, m01: ExprF, m10: ExprF, m11: ExprF): Mat2 =
     Mat2 { m00: m00, m01: m01, m10: m10, m11: m11 }
 
-pub def mat2Identity(): Mat2 =
+pub verified def mat2Identity(): Mat2 =
     Mat2 { m00: f32(1.0), m01: f32(0.0), m10: f32(0.0), m11: f32(1.0) }
 
-pub def mat2Zero(): Mat2 =
+pub verified def mat2Zero(): Mat2 =
     Mat2 { m00: f32(0.0), m01: f32(0.0), m10: f32(0.0), m11: f32(0.0) }
 
 pub instance Add Mat2 Mat2 Mat2 {
@@ -112,16 +112,16 @@ pub instance Mul Mat2 Mat2 Mat2 {
     }
 }
 
-pub def outer2(a: Vec2, c: Vec2): Mat2 =
+pub verified def outer2(a: Vec2, c: Vec2): Mat2 =
     Mat2 { m00: a.x * c.x, m01: a.x * c.y, m10: a.y * c.x, m11: a.y * c.y }
 
-pub def mat2Transpose(a: Mat2): Mat2 =
+pub verified def mat2Transpose(a: Mat2): Mat2 =
     Mat2 { m00: a.m00, m01: a.m10, m10: a.m01, m11: a.m11 }
 
-pub def mat2Det(a: Mat2): ExprF =
+pub verified def mat2Det(a: Mat2): ExprF =
     a.m00 * a.m11 - a.m01 * a.m10
 
-pub def mat2InvT(a: Mat2): Mat2 = {
+pub verified def mat2InvT(a: Mat2): Mat2 = {
     let invDet = 1.0 / mat2Det(a);
     Mat2 {
         m00:  a.m11 * invDet,
@@ -140,7 +140,7 @@ pub data Svd2 {
 }
 
 // Exact, iteration-free analytic 2x2 SVD: F = U * diag(s1, s2) * V^T, with polar rotation R = U * V^T.
-pub def mat2Svd(f: Mat2): Svd2 = {
+pub verified def mat2Svd(f: Mat2): Svd2 = {
     let e = 0.5 * (f.m00 + f.m11);
     let d = 0.5 * (f.m00 - f.m11);
     let g = 0.5 * (f.m01 + f.m10);
@@ -165,7 +165,7 @@ pub def mat2Svd(f: Mat2): Svd2 = {
     }
 }
 
-pub def mat2FromSvd(u: Mat2, s1: ExprF, s2: ExprF, v: Mat2): Mat2 = {
+pub verified def mat2FromSvd(u: Mat2, s1: ExprF, s2: ExprF, v: Mat2): Mat2 = {
     let us = Mat2 {
         m00: u.m00 * s1, m01: u.m01 * s2,
         m10: u.m10 * s1, m11: u.m11 * s2,

@@ -163,7 +163,7 @@ pub def activeBuilder(): KBuilder = match cellGet(gActiveBuilder) {
     },
 }
 
-pub def builderNew(name: String, mode: LaunchMode): KBuilder = {
+pub verified def builderNew(name: String, mode: LaunchMode): KBuilder = {
     let root: Vec Stmt = vecNew();
     let stack: Vec (Vec Stmt) = vecNew();
     vecPush(stack, root);
@@ -181,7 +181,7 @@ pub def builderNew(name: String, mode: LaunchMode): KBuilder = {
     }
 }
 
-pub def builderCurrentBlock(b: KBuilder): Vec Stmt = {
+pub verified def builderCurrentBlock(b: KBuilder): Vec Stmt = {
     let n = vecLen(b.blockStack);
     match vecGet(b.blockStack, n - 1) {
         Some(blk) -> blk,
@@ -189,13 +189,13 @@ pub def builderCurrentBlock(b: KBuilder): Vec Stmt = {
     }
 }
 
-pub def builderPushBlock(b: KBuilder): Vec Stmt = {
+pub verified def builderPushBlock(b: KBuilder): Vec Stmt = {
     let blk: Vec Stmt = vecNew();
     vecPush(b.blockStack, blk);
     blk
 }
 
-pub def builderPopBlock(b: KBuilder): Vec Stmt = {
+pub verified def builderPopBlock(b: KBuilder): Vec Stmt = {
     let n = vecLen(b.blockStack);
     let top = match vecGet(b.blockStack, n - 1) {
         Some(blk) -> blk,
@@ -222,43 +222,43 @@ pub def builderPopBlock(b: KBuilder): Vec Stmt = {
     top
 }
 
-pub def emitStmt(b: KBuilder, st: Stmt): Void =
+pub verified def emitStmt(b: KBuilder, st: Stmt): Void =
     vecPush(builderCurrentBlock(b), st)
 
-pub def emitLet(b: KBuilder, ty: ScalarTy, rv: RVal): Int = {
+pub verified def emitLet(b: KBuilder, ty: ScalarTy, rv: RVal): Int = {
     let id = cellGet(b.nextId);
     cellSet(b.nextId, id + 1);
     emitStmt(b, SLet(id, ty, rv));
     id
 }
 
-pub def allocVarId(b: KBuilder): Int = {
+pub verified def allocVarId(b: KBuilder): Int = {
     let vid = cellGet(b.nextVar);
     cellSet(b.nextVar, vid + 1);
     vid
 }
 
 // Auto-capture a RawBuf into the builder and return its bound slot index.
-pub def captureBufSlot(b: KBuilder, rb: RawBuf, ty: ScalarTy): Int = {
+pub verified def captureBufSlot(b: KBuilder, rb: RawBuf, ty: ScalarTy): Int = {
     let slot = vecLen(b.bufTys);
     vecPush(b.bufTys, ty);
     vecPush(b.capturedBufs, rb);
     slot
 }
 
-pub def addScalarF32(b: KBuilder, v: Float): Int = {
+pub verified def addScalarF32(b: KBuilder, v: Float): Int = {
     let slot = vecLen(b.scalarBits);
     vecPush(b.scalarBits, f32ToBits(v));
     slot
 }
 
-pub def addScalarI32(b: KBuilder, v: Int): Int = {
+pub verified def addScalarI32(b: KBuilder, v: Int): Int = {
     let slot = vecLen(b.scalarBits);
     vecPush(b.scalarBits, v);
     slot
 }
 
-pub def addSharedDecl(b: KBuilder, ty: ScalarTy, len: Int): Int = {
+pub verified def addSharedDecl(b: KBuilder, ty: ScalarTy, len: Int): Int = {
     let slot = vecLen(b.sharedDecls);
     vecPush(b.sharedDecls, SharedDecl { sharedId: slot, ty: ty, len: len });
     slot
@@ -268,7 +268,9 @@ pub def addSharedDecl(b: KBuilder, ty: ScalarTy, len: Int): Int = {
 // Topology Signature (Shape-Agnostic & Scalar-Value-Agnostic SHA-256)
 // ============================================================================
 
-def tyCode(ty: ScalarTy): String = match ty {
+verified def tyCode(ty: ScalarTy): String
+    ensures r -> strLen(r) >= 1
+= match ty {
     TyF32 -> "f",
     TyI32 -> "i",
     TyBool -> "b",
@@ -276,7 +278,9 @@ def tyCode(ty: ScalarTy): String = match ty {
     TyBF16 -> "bf",
 }
 
-def unaryCode(op: UnaryOp): String = match op {
+verified def unaryCode(op: UnaryOp): String
+    ensures r -> strLen(r) >= 2
+= match op {
     OpNeg -> "neg",
     OpAbs -> "abs",
     OpSqrt -> "sqrt",
@@ -293,7 +297,9 @@ def unaryCode(op: UnaryOp): String = match op {
     OpNot -> "not",
 }
 
-def binCode(op: BinOp): String = match op {
+verified def binCode(op: BinOp): String
+    ensures r -> strLen(r) >= 1
+= match op {
     OpAdd -> "+",
     OpSub -> "-",
     OpMul -> "*",
@@ -317,14 +323,16 @@ def binCode(op: BinOp): String = match op {
     OpShr -> ">>",
 }
 
-def atomCode(op: AtomicOp): String = match op {
+verified def atomCode(op: AtomicOp): String
+    ensures r -> strLen(r) >= 3
+= match op {
     AtomAdd -> "aadd",
     AtomMin -> "amin",
     AtomMax -> "amax",
     AtomOr -> "aor",
 }
 
-def sigRVal(sb: StringBuf, rv: RVal): Void = match rv {
+verified def sigRVal(sb: StringBuf, rv: RVal): Void = match rv {
     RvScalarF32(s) -> { bufPushStr(sb, "sf"); bufPushStr(sb, intToStr(s)) },
     RvScalarI32(s) -> { bufPushStr(sb, "si"); bufPushStr(sb, intToStr(s)) },
     RvLitI32(v) -> { bufPushStr(sb, "li"); bufPushStr(sb, intToStr(v)) },
@@ -365,7 +373,7 @@ def sigRVal(sb: StringBuf, rv: RVal): Void = match rv {
     },
 }
 
-def sigStmts(sb: StringBuf, stmts: Vec Stmt): Void = {
+verified def sigStmts(sb: StringBuf, stmts: Vec Stmt): Void = {
     let n = vecLen(stmts);
     let i = cellNew(0);
     while (cellGet(i) < n) {
@@ -428,7 +436,7 @@ def sigStmts(sb: StringBuf, stmts: Vec Stmt): Void = {
     }
 }
 
-pub def builderFinish(b: KBuilder): KernelIR = {
+pub verified def builderFinish(b: KBuilder): KernelIR = {
     let body = match vecGet(b.blockStack, 0) {
         Some(blk) -> blk,
         None -> vecNew(),

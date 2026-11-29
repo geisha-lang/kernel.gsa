@@ -19,7 +19,9 @@ use kernel.ir.{
     Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier
 }
 
-def cudaTy(ty: ScalarTy): String = match ty {
+verified def cudaTy(ty: ScalarTy): String
+    ensures r -> strLen(r) >= 1
+= match ty {
     TyF32 -> "float",
     TyI32 -> "int",
     TyBool -> "bool",
@@ -27,7 +29,7 @@ def cudaTy(ty: ScalarTy): String = match ty {
     TyBF16 -> "unsigned short",
 }
 
-def pushIndent(sb: StringBuf, depth: Int): Void = {
+verified def pushIndent(sb: StringBuf, depth: Int): Void = {
     let i = cellNew(0);
     while (cellGet(i) < depth) {
         bufPushStr(sb, "  ");
@@ -35,7 +37,7 @@ def pushIndent(sb: StringBuf, depth: Int): Void = {
     }
 }
 
-def emitCudaRVal(sb: StringBuf, rv: RVal): Void = match rv {
+verified def emitCudaRVal(sb: StringBuf, rv: RVal): Void = match rv {
     RvScalarF32(s) -> { bufPushStr(sb, "__uint_as_float(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
     RvScalarI32(s) -> { bufPushStr(sb, "(int)(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
     RvLitI32(v) -> bufPushStr(sb, intToStr(v)),
@@ -127,7 +129,7 @@ def emitCudaRVal(sb: StringBuf, rv: RVal): Void = match rv {
     },
 }
 
-def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
+verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
     let n = vecLen(stmts);
     let i = cellNew(0);
     while (cellGet(i) < n) {
@@ -228,7 +230,7 @@ def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
     }
 }
 
-pub def emitCudaKernel(ir: KernelIR): String = {
+pub verified def emitCudaKernel(ir: KernelIR): String = {
     let sb = bufNew();
     bufPushStr(sb, "static __device__ inline float gs_bf16_to_f32(unsigned short h) { return __uint_as_float(((unsigned int)h) << 16); }\n");
     bufPushStr(sb, "static __device__ inline unsigned short gs_f32_to_bf16(float f) { unsigned int u = __float_as_uint(f); return (unsigned short)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16); }\n");

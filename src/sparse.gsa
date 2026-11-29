@@ -49,18 +49,20 @@ pub def sparseActiveBlockCount(sf: SparseField2D a): Int = {
     cellGet(cnt)
 }
 
-pub def sparseGet2(sf: SparseField2D a, x: Int, y: Int, ch: Int): Float = {
-    let bx = x / sf.blockSz;
-    let by = y / sf.blockSz;
-    let bIdx = bx * sf.nBlocksY + by;
-    if (fieldGet1I(sf.mask, bIdx) == 0) 0.0
+pub def sparseGet2(sf: SparseField2D a, x: Int, y: Int, ch: Int): Float =
+    if (sf.blockSz <= 0) 0.0
     else {
-        let lx = x % sf.blockSz;
-        let ly = y % sf.blockSz;
-        let cellIdx = bIdx * (sf.blockSz * sf.blockSz) + lx * sf.blockSz + ly;
-        sfGet1(sf.cells, cellIdx, ch)
+        let bx = x / sf.blockSz;
+        let by = y / sf.blockSz;
+        let bIdx = bx * sf.nBlocksY + by;
+        if (fieldGet1I(sf.mask, bIdx) == 0) 0.0
+        else {
+            let lx = x % sf.blockSz;
+            let ly = y % sf.blockSz;
+            let cellIdx = bIdx * (sf.blockSz * sf.blockSz) + lx * sf.blockSz + ly;
+            sfGet1(sf.cells, cellIdx, ch)
+        }
     }
-}
 
 pub data SparseHandle2D a {
     nBlocksY: Int,
@@ -77,7 +79,7 @@ pub def useSparse2D(sf: SparseField2D a): SparseHandle2D a =
         cellsH: useStruct(sf.cells),
     }
 
-def sparseCellIdx(h: SparseHandle2D a, x: ExprI, y: ExprI): (ExprI, ExprI) = {
+verified def sparseCellIdx(h: SparseHandle2D a, x: ExprI, y: ExprI): (ExprI, ExprI) = {
     let bx = x / h.blockSz;
     let by = y / h.blockSz;
     let lx = modI(x, i32(h.blockSz));

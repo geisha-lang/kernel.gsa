@@ -40,7 +40,9 @@ extern ptr noalloc def call_cpu_kernel(
     parThreshold: Int
 ): Void
 
-def cTy(ty: ScalarTy): String = match ty {
+verified def cTy(ty: ScalarTy): String
+    ensures r -> strLen(r) >= 4
+= match ty {
     TyF32 -> "float",
     TyI32 -> "int32_t",
     TyBool -> "bool",
@@ -48,7 +50,7 @@ def cTy(ty: ScalarTy): String = match ty {
     TyBF16 -> "uint16_t",
 }
 
-def pushIndent(sb: StringBuf, depth: Int): Void = {
+verified def pushIndent(sb: StringBuf, depth: Int): Void = {
     let i = cellNew(0);
     while (cellGet(i) < depth) {
         bufPushStr(sb, "  ");
@@ -56,7 +58,7 @@ def pushIndent(sb: StringBuf, depth: Int): Void = {
     }
 }
 
-def stmtsContainBarrier(stmts: Vec Stmt): Bool = {
+verified def stmtsContainBarrier(stmts: Vec Stmt): Bool = {
     let found = cellNew(false);
     let n = vecLen(stmts);
     let i = cellNew(0);
@@ -76,7 +78,7 @@ def stmtsContainBarrier(stmts: Vec Stmt): Bool = {
     cellGet(found)
 }
 
-def emitCRVal(sb: StringBuf, rv: RVal, suffix: String): Void = match rv {
+verified def emitCRVal(sb: StringBuf, rv: RVal, suffix: String): Void = match rv {
     RvScalarF32(s) -> { bufPushStr(sb, "gs_u32_to_f32(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
     RvScalarI32(s) -> { bufPushStr(sb, "(int32_t)(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
     RvLitI32(v) -> bufPushStr(sb, intToStr(v)),
@@ -168,7 +170,7 @@ def emitCRVal(sb: StringBuf, rv: RVal, suffix: String): Void = match rv {
     },
 }
 
-def emitCStmtsFlat(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
+verified def emitCStmtsFlat(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
     let n = vecLen(stmts);
     let i = cellNew(0);
     while (cellGet(i) < n) {
@@ -271,7 +273,7 @@ def emitCStmtsFlat(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
     }
 }
 
-def emitPhaseDecls(sb: StringBuf, stmts: Vec Stmt, bs: Int): Void = {
+verified def emitPhaseDecls(sb: StringBuf, stmts: Vec Stmt, bs: Int): Void = {
     let n = vecLen(stmts);
     let i = cellNew(0);
     while (cellGet(i) < n) {
@@ -302,7 +304,7 @@ def emitPhaseDecls(sb: StringBuf, stmts: Vec Stmt, bs: Int): Void = {
     }
 }
 
-def emitCStmtsIndexed(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
+verified def emitCStmtsIndexed(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
     let sfx = "[gs_lid]";
     let n = vecLen(stmts);
     let i = cellNew(0);
@@ -406,7 +408,7 @@ def emitCStmtsIndexed(sb: StringBuf, stmts: Vec Stmt, depth: Int): Void = {
     }
 }
 
-def emitCPhased(sb: StringBuf, stmts: Vec Stmt, bs: Int, depth: Int): Void = {
+verified def emitCPhased(sb: StringBuf, stmts: Vec Stmt, bs: Int, depth: Int): Void = {
     let phaseBuf: Vec Stmt = vecNew();
     let flushPhase = () -> {
         if (vecLen(phaseBuf) > 0) {
@@ -509,7 +511,7 @@ def emitCPhased(sb: StringBuf, stmts: Vec Stmt, bs: Int, depth: Int): Void = {
     flushPhase()
 }
 
-pub def emitCpuKernelC(ir: KernelIR): String = {
+pub verified def emitCpuKernelC(ir: KernelIR): String = {
     let sb = bufNew();
     bufPushStr(sb, "#include <stdint.h>\n#include <stdbool.h>\n#include <math.h>\n#include <string.h>\n#include <stdatomic.h>\n#include <pthread.h>\n\n");
     bufPushStr(sb, "static inline float gs_u32_to_f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }\n");

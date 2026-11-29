@@ -53,7 +53,7 @@ pub def useCanvas(c: Canvas): CanvasHandle =
     }
 
 // Pack normalized [0, 1] RGB floats into little-endian RGBA8888 (`0xFF000000 | b<<16 | g<<8 | r`).
-pub def packRgb(r: ExprF, g: ExprF, b: ExprF): ExprI = {
+pub verified def packRgb(r: ExprF, g: ExprF, b: ExprF): ExprI = {
     let ri = f2i(kClampF(r, f32(0.0), f32(1.0)) * 255.0);
     let gi = f2i(kClampF(g, f32(0.0), f32(1.0)) * 255.0);
     let bi = f2i(kClampF(b, f32(0.0), f32(1.0)) * 255.0);
@@ -62,7 +62,7 @@ pub def packRgb(r: ExprF, g: ExprF, b: ExprF): ExprI = {
     bitOr(rgb, i32(-16777216))
 }
 
-pub def packRgbConst(r: Int, g: Int, b: Int): ExprI =
+pub verified def packRgbConst(r: Int, g: Int, b: Int): ExprI =
     i32((-16777216) | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255))
 
 // Bounds-checked pixel write (origin (0, 0) at bottom-left, flipped to top-left in buffer).
@@ -87,6 +87,9 @@ pub def canvasDrawDisk(h: CanvasHandle, cx: ExprI, cy: ExprI, rad: Int, rgba: Ex
     })
 }
 
+verified def safeStrByteAt(s: String, idx: Int): Int =
+    if (idx >= 0 && idx < strLen(s)) strByteAt(s, idx) else 0
+
 // Fast binary PPM (P6) export directly from Unified Memory Canvas (zero intermediate string allocs).
 pub def canvasSavePpm(c: Canvas, path: String): Bool = {
     rawBufSyncToHost(c.pixels.buf);
@@ -98,7 +101,7 @@ pub def canvasSavePpm(c: Canvas, path: String): Bool = {
         withAlloca(64, (hSp) -> {
             let hi = cellNew(0);
             while (cellGet(hi) < hdrLen) {
-                scopedPtrSetByte(hSp, cellGet(hi), strByteAt(hdr, cellGet(hi)));
+                scopedPtrSetByte(hSp, cellGet(hi), safeStrByteAt(hdr, cellGet(hi)));
                 cellSet(hi, cellGet(hi) + 1)
             };
             let _ = c_fwrite(hSp, intToI64(1), intToI64(hdrLen), fp);
