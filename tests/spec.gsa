@@ -23,6 +23,7 @@ use kernel.edsl.{
     warpReduceSum, warpReduceMax,
     ltF, gtF, ltI, geI, eqI, modI, andB, selectF, kSin, kExp, kSqrt, kRsqrt, kLog, kFloor, kClampF, kMaxF, kAtan2, i2f, f2i,
     varNewF, varGetF, varSetF, varAddF, varNewI, varGetI, varSetI,
+    kVar, val, (:=), (:+), (<~), (<=~), (>~), (>=~), (==~), (!=~), (@), kWrite,
     sharedNewF, sharedReadF, sharedWriteF, barrier,
     ifThen, ifThenElse, forRange, whileLoop
 }
@@ -1039,6 +1040,55 @@ def testAstraRegressions(dev: Device, tag: String): Void = {
     check(tag + " K9: sparseAtomicAdd2 emits atomicOr for block mask", strContains(cuSpSrc, "atomicOr("))
 }
 
+def testErgonomicEdsl(dev: Device, tag: String): Void = {
+    let n = 32;
+    let a = field1DF(dev, n);
+    let idxBuf = field1DI(dev, n);
+    let out = field1DF(dev, n);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let k = cellGet(i);
+        fieldSet1F(a, k, intToFloat(k) * 0.5);
+        cellSet(i, k + 1)
+    };
+
+    launchElements(dev, "ergonomic_edsl", n, () -> {
+        let ha = useFieldF(a);
+        let hi = useFieldI(idxBuf);
+        let ho = useFieldF(out);
+        let tid = threadId();
+        let lane = tid % i32(8);
+        let mask = tid & i32(3);
+        let acc = kVar(0.0);
+        let cnt = kVar(0);
+        whileLoop(
+            () -> andB(val(cnt) <~ 4, val(acc) <~ 100.0),
+            () -> {
+                acc :+ (ha @ tid) + i2f(mask);
+                cnt :+ i32(1)
+            }
+        );
+        ifThen(lane >=~ 4, () -> acc := val(acc) * 0.5);
+        kWrite(hi, tid, lane | mask);
+        kWrite(ho, tid, val(acc))
+    });
+    sync(dev);
+
+    let ok = cellNew(true);
+    let j = cellNew(0);
+    while (cellGet(j) < n) {
+        let k = cellGet(j);
+        let lane = k % 8;
+        let mask = k & 3;
+        let base = 4.0 * (intToFloat(k) * 0.5 + intToFloat(mask));
+        let expected = if (lane >= 4) base * 0.5 else base;
+        if (!approxEq(fieldGet1F(out, k), expected, 1.0e-4)) cellSet(ok, false) else ();
+        if (fieldGet1I(idxBuf, k) != (lane | mask)) cellSet(ok, false) else ();
+        cellSet(j, k + 1)
+    };
+    check(tag + " Ergonomic eDSL (<~, >=~, %, &, |, kVar, val, :=, :+, @, kWrite)", cellGet(ok))
+}
+
 def main(): Void = {
     printLn("=== kernel.gsa M1 + M2 + M3 Test Suite ===");
     testCudaCodegen();
@@ -1061,6 +1111,7 @@ def main(): Void = {
     testDiffPhysicsInverse(Cpu, "CPU");
     testCanvasRender(Cpu, "CPU");
     testDlPrimitives(Cpu, "CPU");
+    testErgonomicEdsl(Cpu, "CPU");
     testAstraRegressions(Cpu, "CPU");
 
     if (metalAvailable()) {
@@ -1085,6 +1136,7 @@ def main(): Void = {
         testDiffPhysicsInverse(gpu, "Metal");
         testCanvasRender(gpu, "Metal");
         testDlPrimitives(gpu, "Metal");
+        testErgonomicEdsl(gpu, "Metal");
         testAstraRegressions(gpu, "Metal")
     } else {
         printLn("[Metal not available on this host, skipping GPU checks]")
@@ -1110,6 +1162,7 @@ def main(): Void = {
         testDiffPhysicsInverse(cu, "CUDA");
         testCanvasRender(cu, "CUDA");
         testDlPrimitives(cu, "CUDA");
+        testErgonomicEdsl(cu, "CUDA");
         testAstraRegressions(cu, "CUDA")
     } else {
         printLn("[CUDA not available on this host, skipping NVIDIA GPU checks]")

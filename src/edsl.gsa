@@ -132,6 +132,11 @@ pub instance Mul ExprI Int ExprI { def (*)(a: ExprI, c: Int): ExprI = binI(OpMul
 pub instance Div Int ExprI ExprI { def (/)(a: Int, c: ExprI): ExprI = binI(OpDiv, i32(a), c) }
 pub instance Div ExprI Int ExprI { def (/)(a: ExprI, c: Int): ExprI = binI(OpDiv, a, i32(c)) }
 
+pub instance Rem ExprI { def (%)(a: ExprI, c: ExprI): ExprI = binI(OpMod, a, c) }
+pub instance BitAnd ExprI { def (&)(a: ExprI, c: ExprI): ExprI = binI(OpBitAnd, a, c) }
+pub instance BitOr ExprI { def (|)(a: ExprI, c: ExprI): ExprI = binI(OpBitOr, a, c) }
+pub instance BitXor ExprI { def (^)(a: ExprI, c: ExprI): ExprI = binI(OpBitXor, a, c) }
+
 pub verified def modI(a: ExprI, c: ExprI): ExprI = binI(OpMod, a, c)
 pub verified def bitAnd(a: ExprI, c: ExprI): ExprI = binI(OpBitAnd, a, c)
 pub verified def bitOr(a: ExprI, c: ExprI): ExprI = binI(OpBitOr, a, c)
@@ -142,6 +147,70 @@ pub verified def shrI(a: ExprI, c: ExprI): ExprI = binI(OpShr, a, c)
 // ============================================================================
 // Comparisons, Logic, Select & Math
 // ============================================================================
+
+/// Ergonomic kernel comparison operators returning `ExprB` (`<~`, `<=~`, `>~`, `>=~`, `==~`, `!=~`).
+pub concept KernelCmp a b {
+    def (<~)(x: a, y: b): ExprB,
+    def (<=~)(x: a, y: b): ExprB,
+    def (>~)(x: a, y: b): ExprB,
+    def (>=~)(x: a, y: b): ExprB,
+    def (==~)(x: a, y: b): ExprB,
+    def (!=~)(x: a, y: b): ExprB
+}
+
+pub instance KernelCmp ExprF ExprF {
+    def (<~)(a: ExprF, c: ExprF): ExprB = cmpF(OpLt, a, c)
+    def (<=~)(a: ExprF, c: ExprF): ExprB = cmpF(OpLe, a, c)
+    def (>~)(a: ExprF, c: ExprF): ExprB = cmpF(OpGt, a, c)
+    def (>=~)(a: ExprF, c: ExprF): ExprB = cmpF(OpGe, a, c)
+    def (==~)(a: ExprF, c: ExprF): ExprB = cmpF(OpEq, a, c)
+    def (!=~)(a: ExprF, c: ExprF): ExprB = cmpF(OpNe, a, c)
+}
+
+pub instance KernelCmp ExprF Float {
+    def (<~)(a: ExprF, c: Float): ExprB = cmpF(OpLt, a, f32(c))
+    def (<=~)(a: ExprF, c: Float): ExprB = cmpF(OpLe, a, f32(c))
+    def (>~)(a: ExprF, c: Float): ExprB = cmpF(OpGt, a, f32(c))
+    def (>=~)(a: ExprF, c: Float): ExprB = cmpF(OpGe, a, f32(c))
+    def (==~)(a: ExprF, c: Float): ExprB = cmpF(OpEq, a, f32(c))
+    def (!=~)(a: ExprF, c: Float): ExprB = cmpF(OpNe, a, f32(c))
+}
+
+pub instance KernelCmp Float ExprF {
+    def (<~)(a: Float, c: ExprF): ExprB = cmpF(OpLt, f32(a), c)
+    def (<=~)(a: Float, c: ExprF): ExprB = cmpF(OpLe, f32(a), c)
+    def (>~)(a: Float, c: ExprF): ExprB = cmpF(OpGt, f32(a), c)
+    def (>=~)(a: Float, c: ExprF): ExprB = cmpF(OpGe, f32(a), c)
+    def (==~)(a: Float, c: ExprF): ExprB = cmpF(OpEq, f32(a), c)
+    def (!=~)(a: Float, c: ExprF): ExprB = cmpF(OpNe, f32(a), c)
+}
+
+pub instance KernelCmp ExprI ExprI {
+    def (<~)(a: ExprI, c: ExprI): ExprB = cmpI(OpLt, a, c)
+    def (<=~)(a: ExprI, c: ExprI): ExprB = cmpI(OpLe, a, c)
+    def (>~)(a: ExprI, c: ExprI): ExprB = cmpI(OpGt, a, c)
+    def (>=~)(a: ExprI, c: ExprI): ExprB = cmpI(OpGe, a, c)
+    def (==~)(a: ExprI, c: ExprI): ExprB = cmpI(OpEq, a, c)
+    def (!=~)(a: ExprI, c: ExprI): ExprB = cmpI(OpNe, a, c)
+}
+
+pub instance KernelCmp ExprI Int {
+    def (<~)(a: ExprI, c: Int): ExprB = cmpI(OpLt, a, i32(c))
+    def (<=~)(a: ExprI, c: Int): ExprB = cmpI(OpLe, a, i32(c))
+    def (>~)(a: ExprI, c: Int): ExprB = cmpI(OpGt, a, i32(c))
+    def (>=~)(a: ExprI, c: Int): ExprB = cmpI(OpGe, a, i32(c))
+    def (==~)(a: ExprI, c: Int): ExprB = cmpI(OpEq, a, i32(c))
+    def (!=~)(a: ExprI, c: Int): ExprB = cmpI(OpNe, a, i32(c))
+}
+
+pub instance KernelCmp Int ExprI {
+    def (<~)(a: Int, c: ExprI): ExprB = cmpI(OpLt, i32(a), c)
+    def (<=~)(a: Int, c: ExprI): ExprB = cmpI(OpLe, i32(a), c)
+    def (>~)(a: Int, c: ExprI): ExprB = cmpI(OpGt, i32(a), c)
+    def (>=~)(a: Int, c: ExprI): ExprB = cmpI(OpGe, i32(a), c)
+    def (==~)(a: Int, c: ExprI): ExprB = cmpI(OpEq, i32(a), c)
+    def (!=~)(a: Int, c: ExprI): ExprB = cmpI(OpNe, i32(a), c)
+}
 
 pub verified def ltF(a: ExprF, c: ExprF): ExprB = cmpF(OpLt, a, c)
 pub verified def leF(a: ExprF, c: ExprF): ExprB = cmpF(OpLe, a, c)
@@ -227,6 +296,52 @@ pub verified def varGetI(v: VarI): ExprI =
 
 pub verified def varSetI(v: VarI, val: ExprI): Void =
     emitStmt(activeBuilder(), SStoreLocal(v.varId, val.id))
+
+pub verified def varAddI(v: VarI, delta: ExprI): Void =
+    varSetI(v, varGetI(v) + delta)
+
+/// Unified mutable local variable operations (`val`, `:=`, `:+`).
+pub concept KVar v e | v -> e {
+    def val(v: v): e,
+    def (:=)(v: v, x: e): Void,
+    def (:+)(v: v, x: e): Void
+}
+
+/// Polymorphic mutable local variable constructor (`kVar(0.0)`, `kVar(0)`, `kVar(expr)`).
+pub concept KVarInit e v | e -> v {
+    def kVar(init: e): v
+}
+
+pub instance KVar VarF ExprF {
+    def val(v: VarF): ExprF = varGetF(v)
+    def (:=)(v: VarF, x: ExprF): Void = varSetF(v, x)
+    def (:+)(v: VarF, x: ExprF): Void = varAddF(v, x)
+}
+
+pub instance KVar VarI ExprI {
+    def val(v: VarI): ExprI = varGetI(v)
+    def (:=)(v: VarI, x: ExprI): Void = varSetI(v, x)
+    def (:+)(v: VarI, x: ExprI): Void = varAddI(v, x)
+}
+
+pub instance KVarInit ExprF VarF { def kVar(init: ExprF): VarF = varNewF(init) }
+pub instance KVarInit ExprI VarI { def kVar(init: ExprI): VarI = varNewI(init) }
+pub instance KVarInit Float VarF { def kVar(init: Float): VarF = varNewF(f32(init)) }
+pub instance KVarInit Int VarI   { def kVar(init: Int): VarI   = varNewI(i32(init)) }
+
+/// Unified 1D indexed read (`h @ idx`) and write (`kWrite(h, idx, v)`) for fields and shared memory.
+pub concept KRead h e | h -> e {
+    def (@)(h: h, idx: ExprI): e
+}
+
+pub concept KWrite h e | h -> e {
+    def kWrite(h: h, idx: ExprI, v: e): Void
+}
+
+pub instance KRead SharedF ExprF { def (@)(sh: SharedF, idx: ExprI): ExprF = sharedReadF(sh, idx) }
+pub instance KRead SharedI ExprI { def (@)(sh: SharedI, idx: ExprI): ExprI = sharedReadI(sh, idx) }
+pub instance KWrite SharedF ExprF { def kWrite(sh: SharedF, idx: ExprI, v: ExprF): Void = sharedWriteF(sh, idx, v) }
+pub instance KWrite SharedI ExprI { def kWrite(sh: SharedI, idx: ExprI, v: ExprI): Void = sharedWriteI(sh, idx, v) }
 
 // ============================================================================
 // Threadgroup / Shared Memory & Barrier

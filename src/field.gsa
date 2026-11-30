@@ -18,6 +18,7 @@ use kernel.device.{
 use kernel.ir.{TyF32, TyI32, TyF16, TyBF16, activeBuilder, captureBufSlot}
 use kernel.edsl.{
     ExprF, ExprI, i32, bitAnd, bitOr, shlI,
+    KRead, KWrite,
     bufReadF, bufWriteF, bufAtomicAddF, bufReadI, bufWriteI, bufAtomicAddI, bufAtomicOrI,
     bufReadF16, bufWriteF16, bufReadBF16, bufWriteBF16
 }
@@ -323,3 +324,19 @@ pub def write2(h: StructHandle a, x: ExprI, y: ExprI, val: a): Void =
 
 pub def atomicAdd2(h: StructHandle a, x: ExprI, y: ExprI, val: a): Void =
     elemWrite((ch, v) -> bufAtomicAddF(h.slot, sfIdx2(h, x, y, ch), v), cellNew(0), val)
+
+// Ergonomic `h @ idx` and `kWrite(h, idx, val)` instances for all 1D field handles
+pub instance KRead HandleF ExprF { def (@)(h: HandleF, i: ExprI): ExprF = read1F(h, i) }
+pub instance KWrite HandleF ExprF { def kWrite(h: HandleF, i: ExprI, v: ExprF): Void = write1F(h, i, v) }
+
+pub instance KRead HandleI ExprI { def (@)(h: HandleI, i: ExprI): ExprI = read1I(h, i) }
+pub instance KWrite HandleI ExprI { def kWrite(h: HandleI, i: ExprI, v: ExprI): Void = write1I(h, i, v) }
+
+pub instance KRead HandleF16 ExprF { def (@)(h: HandleF16, i: ExprI): ExprF = read1F16(h, i) }
+pub instance KWrite HandleF16 ExprF { def kWrite(h: HandleF16, i: ExprI, v: ExprF): Void = write1F16(h, i, v) }
+
+pub instance KRead HandleBF16 ExprF { def (@)(h: HandleBF16, i: ExprI): ExprF = read1BF16(h, i) }
+pub instance KWrite HandleBF16 ExprF { def kWrite(h: HandleBF16, i: ExprI, v: ExprF): Void = write1BF16(h, i, v) }
+
+pub instance (FieldElem a) => KRead (StructHandle a) a { def (@)(h: StructHandle a, i: ExprI): a = read1(h, i) }
+pub instance (FieldElem a) => KWrite (StructHandle a) a { def kWrite(h: StructHandle a, i: ExprI, v: a): Void = write1(h, i, v) }
