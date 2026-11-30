@@ -1,0 +1,314 @@
+// Strongly-Typed Static-Shape Tile & Hardware MMA eDSL (`kernel.tile`).
+//
+// Follows `std.simd`'s phantom marker style (`T1..T256`, `TF32`/`TF16`/`TBF16`) so
+// Hindley-Milner checks tile dimensions (`m x k` @ `k x n` + `m x n`) at compile time
+// while dynamic tensor shapes (`seqLen`, `kLen`, `stride`) flow through `ExprI` uniforms.
+
+use kernel.ir.{
+    ScalarTy, TyF32, TyF16, TyBF16,
+    UnaryOp, OpExp,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpMin, OpMax,
+    Stmt, STileFill, STileLoad, STileStore, STileMma,
+    STileBin, STileBinScalar, STileUnary, STileRowReduce, STileRowBin,
+    activeBuilder, emitStmt, allocTileDecl
+}
+use kernel.edsl.{ExprF, ExprI, f32, i32}
+use kernel.field.{HandleF, HandleF16, HandleBF16}
+
+// ============================================================================
+// 1. Open `TileDim` Concept & Predefined Phantom Dimension Markers
+// ============================================================================
+
+/// Phantom proxy passed to `TileDim` / `TileElem` concept methods.
+pub data DimProxy a { DimProxy }
+
+/// Open concept mapping a phantom dimension marker type to its integer size.
+pub concept TileDim d {
+    def tileDimVal(p: DimProxy d): Int
+}
+
+pub data T1 {}
+pub data T2 {}
+pub data T4 {}
+pub data T8 {}
+pub data T16 {}
+pub data T24 {}
+pub data T32 {}
+pub data T48 {}
+pub data T64 {}
+pub data T96 {}
+pub data T128 {}
+pub data T256 {}
+
+pub instance TileDim T1   { def tileDimVal(_: DimProxy T1): Int = 1 }
+pub instance TileDim T2   { def tileDimVal(_: DimProxy T2): Int = 2 }
+pub instance TileDim T4   { def tileDimVal(_: DimProxy T4): Int = 4 }
+pub instance TileDim T8   { def tileDimVal(_: DimProxy T8): Int = 8 }
+pub instance TileDim T16  { def tileDimVal(_: DimProxy T16): Int = 16 }
+pub instance TileDim T24  { def tileDimVal(_: DimProxy T24): Int = 24 }
+pub instance TileDim T32  { def tileDimVal(_: DimProxy T32): Int = 32 }
+pub instance TileDim T48  { def tileDimVal(_: DimProxy T48): Int = 48 }
+pub instance TileDim T64  { def tileDimVal(_: DimProxy T64): Int = 64 }
+pub instance TileDim T96  { def tileDimVal(_: DimProxy T96): Int = 96 }
+pub instance TileDim T128 { def tileDimVal(_: DimProxy T128): Int = 128 }
+pub instance TileDim T256 { def tileDimVal(_: DimProxy T256): Int = 256 }
+
+// ============================================================================
+// 2. Tile Element Type Markers & Buffer Handle Concept
+// ============================================================================
+
+pub data ElemProxy e { ElemProxy }
+
+pub concept TileElem e {
+    def tileScalarTy(p: ElemProxy e): ScalarTy
+}
+
+pub data TF32 {}
+pub data TF16 {}
+pub data TBF16 {}
+
+pub instance TileElem TF32  { def tileScalarTy(_: ElemProxy TF32): ScalarTy = TyF32 }
+pub instance TileElem TF16  { def tileScalarTy(_: ElemProxy TF16): ScalarTy = TyF16 }
+pub instance TileElem TBF16 { def tileScalarTy(_: ElemProxy TBF16): ScalarTy = TyBF16 }
+
+/// Buffer handle abstraction for `HandleF`, `HandleF16`, and `HandleBF16`.
+pub concept TileBuf h {
+    def tileBufSlot(h: h): Int,
+    def tileBufTy(h: h): ScalarTy
+}
+
+pub instance TileBuf HandleF {
+    def tileBufSlot(h: HandleF): Int = h.slot
+    def tileBufTy(_: HandleF): ScalarTy = TyF32
+}
+
+pub instance TileBuf HandleF16 {
+    def tileBufSlot(h: HandleF16): Int = h.slot
+    def tileBufTy(_: HandleF16): ScalarTy = TyF16
+}
+
+pub instance TileBuf HandleBF16 {
+    def tileBufSlot(h: HandleBF16): Int = h.slot
+    def tileBufTy(_: HandleBF16): ScalarTy = TyBF16
+}
+
+// ============================================================================
+// 3. `Tile m n e` Type & Core Operations
+// ============================================================================
+
+/// Statically-shaped 2D tile (`rows = m`, `cols = n`, element marker `e`).
+pub data Tile m n e {
+    tileId: Int,
+    rows: Int,
+    cols: Int,
+}
+
+def newTile(ty: ScalarTy, rows: Int, cols: Int): Tile m n e = {
+    let tid = allocTileDecl(activeBuilder(), ty, rows, cols);
+    Tile { tileId: tid, rows: rows, cols: cols }
+}
+
+/// Allocate a tile filled with a scalar value `v`.
+pub def tileFill(v: ExprF): (TileDim m, TileDim n, TileElem e) => (ExprF) -> Tile m n e = {
+    let pm: DimProxy m = DimProxy;
+    let pn: DimProxy n = DimProxy;
+    let pe: ElemProxy e = ElemProxy;
+    let t: Tile m n e = newTile(tileScalarTy(pe), tileDimVal(pm), tileDimVal(pn));
+    emitStmt(activeBuilder(), STileFill(t.tileId, v.id));
+    t
+}
+
+/// Allocate a zero-initialized tile.
+pub def tileZero(): (TileDim m, TileDim n, TileElem e) => () -> Tile m n e =
+    tileFill(f32(0.0))
+
+/// Cooperatively load a `m x n` tile from `h` at `(rowOff, colOff)` with row stride `stride`.
+pub def loadTile(
+    h: h,
+    rowOff: ExprI,
+    colOff: ExprI,
+    stride: ExprI
+): (TileDim m, TileDim n, TileElem e, TileBuf h) => (h, ExprI, ExprI, ExprI) -> Tile m n e =
+    loadTileMasked(h, rowOff, colOff, stride, i32(0x7fffffff), i32(0x7fffffff), f32(0.0))
+
+/// Cooperatively load a `m x n` tile with bounds `(validRows, validCols)` and `padVal` fill.
+pub def loadTileMasked(
+    h: h,
+    rowOff: ExprI,
+    colOff: ExprI,
+    stride: ExprI,
+    validRows: ExprI,
+    validCols: ExprI,
+    padVal: ExprF
+): (TileDim m, TileDim n, TileElem e, TileBuf h) => (h, ExprI, ExprI, ExprI, ExprI, ExprI, ExprF) -> Tile m n e = {
+    let pm: DimProxy m = DimProxy;
+    let pn: DimProxy n = DimProxy;
+    let pe: ElemProxy e = ElemProxy;
+    let t: Tile m n e = newTile(tileScalarTy(pe), tileDimVal(pm), tileDimVal(pn));
+    emitStmt(activeBuilder(), STileLoad(
+        t.tileId, tileBufSlot(h), tileBufTy(h),
+        rowOff.id, colOff.id, stride.id,
+        validRows.id, validCols.id, padVal.id
+    ));
+    t
+}
+
+/// Cooperatively store a `m x n` tile to `h` at `(rowOff, colOff)` with row stride `stride`.
+pub def storeTile(
+    h: h,
+    rowOff: ExprI,
+    colOff: ExprI,
+    stride: ExprI,
+    t: Tile m n e
+): (TileBuf h) => (h, ExprI, ExprI, ExprI, Tile m n e) -> Void =
+    storeTileMasked(h, rowOff, colOff, stride, i32(0x7fffffff), i32(0x7fffffff), t)
+
+/// Cooperatively store a `m x n` tile with bounds `(validRows, validCols)`.
+pub def storeTileMasked(
+    h: h,
+    rowOff: ExprI,
+    colOff: ExprI,
+    stride: ExprI,
+    validRows: ExprI,
+    validCols: ExprI,
+    t: Tile m n e
+): (TileBuf h) => (h, ExprI, ExprI, ExprI, ExprI, ExprI, Tile m n e) -> Void =
+    emitStmt(activeBuilder(), STileStore(
+        t.tileId, tileBufSlot(h), tileBufTy(h),
+        rowOff.id, colOff.id, stride.id,
+        validRows.id, validCols.id
+    ))
+
+/// Hardware matrix multiply-accumulate: `a (m x k) @ b (k x n) + acc (m x n) -> Tile m n TF32`.
+pub def mma(a: Tile m k e, b: Tile k n e, acc: Tile m n TF32): Tile m n TF32 = {
+    let dst: Tile m n TF32 = newTile(TyF32, acc.rows, acc.cols);
+    emitStmt(activeBuilder(), STileMma(dst.tileId, a.tileId, b.tileId, acc.tileId));
+    dst
+}
+
+/// Overwrite `dst` tile contents in-place with `src` (ideal for accumulating inside `forRangeStep`).
+pub def tileSet(dst: Tile m n e, src: Tile m n e): Void =
+    emitStmt(activeBuilder(), STileBinScalar(OpAdd, dst.tileId, src.tileId, f32(0.0).id))
+
+/// Cast a tile between element precisions (`TF32` <-> `TF16` / `TBF16`).
+pub def tileCast(t: Tile m n src): (TileElem dst) => (Tile m n src) -> Tile m n dst = {
+    let pd: ElemProxy dst = ElemProxy;
+    let out: Tile m n dst = newTile(tileScalarTy(pd), t.rows, t.cols);
+    emitStmt(activeBuilder(), STileBinScalar(OpAdd, out.tileId, t.tileId, f32(0.0).id));
+    out
+}
+
+// ============================================================================
+// 4. Elementwise Tile Operators & Math
+// ============================================================================
+
+def tileBin(op: BinOp, a: Tile m n e, b: Tile m n e, ty: ScalarTy): Tile m n e = {
+    let out: Tile m n e = newTile(ty, a.rows, a.cols);
+    emitStmt(activeBuilder(), STileBin(op, out.tileId, a.tileId, b.tileId));
+    out
+}
+
+def tileBinS(op: BinOp, a: Tile m n e, s: ExprF, ty: ScalarTy): Tile m n e = {
+    let out: Tile m n e = newTile(ty, a.rows, a.cols);
+    emitStmt(activeBuilder(), STileBinScalar(op, out.tileId, a.tileId, s.id));
+    out
+}
+
+def tileUn(op: UnaryOp, a: Tile m n e, ty: ScalarTy): Tile m n e = {
+    let out: Tile m n e = newTile(ty, a.rows, a.cols);
+    emitStmt(activeBuilder(), STileUnary(op, out.tileId, a.tileId));
+    out
+}
+
+pub instance (TileElem e) => Add (Tile m n e) (Tile m n e) (Tile m n e) {
+    def (+)(a: Tile m n e, b: Tile m n e): Tile m n e = {
+        let pe: ElemProxy e = ElemProxy;
+        tileBin(OpAdd, a, b, tileScalarTy(pe))
+    }
+}
+
+pub instance (TileElem e) => Sub (Tile m n e) (Tile m n e) (Tile m n e) {
+    def (-)(a: Tile m n e, b: Tile m n e): Tile m n e = {
+        let pe: ElemProxy e = ElemProxy;
+        tileBin(OpSub, a, b, tileScalarTy(pe))
+    }
+}
+
+pub instance (TileElem e) => Mul (Tile m n e) (Tile m n e) (Tile m n e) {
+    def (*)(a: Tile m n e, b: Tile m n e): Tile m n e = {
+        let pe: ElemProxy e = ElemProxy;
+        tileBin(OpMul, a, b, tileScalarTy(pe))
+    }
+}
+
+pub instance (TileElem e) => Div (Tile m n e) (Tile m n e) (Tile m n e) {
+    def (/)(a: Tile m n e, b: Tile m n e): Tile m n e = {
+        let pe: ElemProxy e = ElemProxy;
+        tileBin(OpDiv, a, b, tileScalarTy(pe))
+    }
+}
+
+pub instance (TileElem e) => Add (Tile m n e) ExprF (Tile m n e) {
+    def (+)(a: Tile m n e, s: ExprF): Tile m n e = {
+        let pe: ElemProxy e = ElemProxy;
+        tileBinS(OpAdd, a, s, tileScalarTy(pe))
+    }
+}
+
+pub instance (TileElem e) => Mul (Tile m n e) ExprF (Tile m n e) {
+    def (*)(a: Tile m n e, s: ExprF): Tile m n e = {
+        let pe: ElemProxy e = ElemProxy;
+        tileBinS(OpMul, a, s, tileScalarTy(pe))
+    }
+}
+
+pub instance (TileElem e) => Mul (Tile m n e) Float (Tile m n e) {
+    def (*)(a: Tile m n e, s: Float): Tile m n e = {
+        let pe: ElemProxy e = ElemProxy;
+        tileBinS(OpMul, a, f32(s), tileScalarTy(pe))
+    }
+}
+
+pub def tileExp(a: Tile m n e): (TileElem e) => (Tile m n e) -> Tile m n e = {
+    let pe: ElemProxy e = ElemProxy;
+    tileUn(OpExp, a, tileScalarTy(pe))
+}
+
+pub def tileMax(a: Tile m n e, b: Tile m n e): (TileElem e) => (Tile m n e, Tile m n e) -> Tile m n e = {
+    let pe: ElemProxy e = ElemProxy;
+    tileBin(OpMax, a, b, tileScalarTy(pe))
+}
+
+pub def tileMin(a: Tile m n e, b: Tile m n e): (TileElem e) => (Tile m n e, Tile m n e) -> Tile m n e = {
+    let pe: ElemProxy e = ElemProxy;
+    tileBin(OpMin, a, b, tileScalarTy(pe))
+}
+
+// ============================================================================
+// 5. Row Reductions & Row-Broadcast Operations
+// ============================================================================
+
+/// Row-wise maximum: `Tile m n TF32 -> Tile m T1 TF32`.
+pub def rowMax(t: Tile m n TF32): Tile m T1 TF32 = {
+    let out: Tile m T1 TF32 = newTile(TyF32, t.rows, 1);
+    emitStmt(activeBuilder(), STileRowReduce(true, out.tileId, t.tileId));
+    out
+}
+
+/// Row-wise sum: `Tile m n TF32 -> Tile m T1 TF32`.
+pub def rowSum(t: Tile m n TF32): Tile m T1 TF32 = {
+    let out: Tile m T1 TF32 = newTile(TyF32, t.rows, 1);
+    emitStmt(activeBuilder(), STileRowReduce(false, out.tileId, t.tileId));
+    out
+}
+
+def tileRowBin(op: BinOp, t: Tile m n TF32, v: Tile m T1 TF32): Tile m n TF32 = {
+    let out: Tile m n TF32 = newTile(TyF32, t.rows, t.cols);
+    emitStmt(activeBuilder(), STileRowBin(op, out.tileId, t.tileId, v.tileId));
+    out
+}
+
+pub def addRow(t: Tile m n TF32, v: Tile m T1 TF32): Tile m n TF32 = tileRowBin(OpAdd, t, v)
+pub def subRow(t: Tile m n TF32, v: Tile m T1 TF32): Tile m n TF32 = tileRowBin(OpSub, t, v)
+pub def mulRow(t: Tile m n TF32, v: Tile m T1 TF32): Tile m n TF32 = tileRowBin(OpMul, t, v)
+pub def divRow(t: Tile m n TF32, v: Tile m T1 TF32): Tile m n TF32 = tileRowBin(OpDiv, t, v)

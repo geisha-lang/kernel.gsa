@@ -25,7 +25,11 @@ use kernel.edsl.{
     varNewF, varGetF, varSetF, varAddF, varNewI, varGetI, varSetI,
     kVar, val, (:=), (:+), (<~), (<=~), (>~), (>=~), (==~), (!=~), (@), kWrite,
     sharedNewF, sharedReadF, sharedWriteF, barrier,
-    ifThen, ifThenElse, forRange, whileLoop
+    ifThen, ifThenElse, forRange, forRangeStep, whileLoop
+}
+use kernel.tile.{
+    T16, TF32, TF16, Tile, tileZero, tileSet, loadTile, loadTileMasked, storeTile, storeTileMasked,
+    mma, tileExp, rowMax, rowSum, subRow, divRow
 }
 use kernel.linalg.{Vec2, Mat2, vec2, vec2Zero, mat2, mat2Identity, mat2Det, mat2InvT, mat2Transpose, outer2}
 use kernel.field.{
@@ -1089,6 +1093,134 @@ def testErgonomicEdsl(dev: Device, tag: String): Void = {
     check(tag + " Ergonomic eDSL (<~, >=~, %, &, |, kVar, val, :=, :+, @, kWrite)", cellGet(ok))
 }
 
+def testTileMmaAndSoftmax(dev: Device, tag: String): Void = {
+    // 1. Dynamic non-aligned GEMM (M=19, N=21, K=25) via static Tile T16 T16 TF32 + masked load/store + K-loop
+    let mLen = 19;
+    let nLen = 21;
+    let kLen = 25;
+    let a = field1DF(dev, mLen * kLen);
+    let b = field1DF(dev, kLen * nLen);
+    let c = field1DF(dev, mLen * nLen);
+    let r = cellNew(0);
+    while (cellGet(r) < mLen) {
+        let rr = cellGet(r);
+        let k = cellNew(0);
+        while (cellGet(k) < kLen) {
+            let kk = cellGet(k);
+            fieldSet1F(a, rr * kLen + kk, intToFloat(((rr * 3 + kk) % 7) - 3) * 0.25);
+            cellSet(k, kk + 1)
+        };
+        cellSet(r, rr + 1)
+    };
+    let k2 = cellNew(0);
+    while (cellGet(k2) < kLen) {
+        let kk = cellGet(k2);
+        let col = cellNew(0);
+        while (cellGet(col) < nLen) {
+            let cc = cellGet(col);
+            fieldSet1F(b, kk * nLen + cc, intToFloat(((kk + cc * 5) % 9) - 4) * 0.2);
+            cellSet(col, cc + 1)
+        };
+        cellSet(k2, kk + 1)
+    };
+
+    let gx = (mLen + 15) / 16;
+    let gy = (nLen + 15) / 16;
+    launchTiled2D(dev, "tile_gemm_masked", gx, gy, 32, () -> {
+        let ha = useFieldF(a);
+        let hb = useFieldF(b);
+        let hc = useFieldF(c);
+        let rowOff = blockId() * 16;
+        let colOff = blockIdY() * 16;
+        let vm = paramI32(mLen);
+        let vn = paramI32(nLen);
+        let vk = paramI32(kLen);
+        let acc = tileZero();
+        forRangeStep(i32(0), vk, i32(16), (kOff) -> {
+            let ta: Tile T16 T16 TF32 = loadTileMasked(ha, rowOff, kOff, vk, vm, vk, f32(0.0));
+            let tb: Tile T16 T16 TF32 = loadTileMasked(hb, kOff, colOff, vn, vk, vn, f32(0.0));
+            tileSet(acc, mma(ta, tb, acc))
+        });
+        storeTileMasked(hc, rowOff, colOff, vn, vm, vn, acc)
+    });
+    sync(dev);
+
+    let gemmOk = cellNew(true);
+    let ri = cellNew(0);
+    while (cellGet(ri) < mLen) {
+        let rr = cellGet(ri);
+        let ci = cellNew(0);
+        while (cellGet(ci) < nLen) {
+            let cc = cellGet(ci);
+            let expected = cellNew(0.0);
+            let ki = cellNew(0);
+            while (cellGet(ki) < kLen) {
+                let kk = cellGet(ki);
+                cellSet(expected, cellGet(expected) + fieldGet1F(a, rr * kLen + kk) * fieldGet1F(b, kk * nLen + cc));
+                cellSet(ki, kk + 1)
+            };
+            if (!approxEq(fieldGet1F(c, rr * nLen + cc), cellGet(expected), 1.0e-3)) cellSet(gemmOk, false) else ();
+            cellSet(ci, cc + 1)
+        };
+        cellSet(ri, rr + 1)
+    };
+    check(tag + " Tile GEMM dynamic non-aligned (19x21x25) via Tile T16 T16 TF32", cellGet(gemmOk));
+
+    // 2. Tile Fused Row-Softmax (rowMax + subRow + tileExp + rowSum + divRow)
+    let smIn = field1DF(dev, 16 * 16);
+    let smOut = field1DF(dev, 16 * 16);
+    let si = cellNew(0);
+    while (cellGet(si) < 256) {
+        let idx = cellGet(si);
+        fieldSet1F(smIn, idx, intToFloat((idx % 11) - 5) * 0.3);
+        cellSet(si, idx + 1)
+    };
+    launchTiled(dev, "tile_softmax_16x16", 1, 32, () -> {
+        let hi = useFieldF(smIn);
+        let ho = useFieldF(smOut);
+        let t: Tile T16 T16 TF32 = loadTile(hi, i32(0), i32(0), i32(16));
+        let mx = rowMax(t);
+        let ex = tileExp(subRow(t, mx));
+        let sm = rowSum(ex);
+        let probs = divRow(ex, sm);
+        storeTile(ho, i32(0), i32(0), i32(16), probs)
+    });
+    sync(dev);
+
+    let smOk = cellNew(true);
+    let sr = cellNew(0);
+    while (cellGet(sr) < 16) {
+        let rowSumV = cellNew(0.0);
+        let sc2 = cellNew(0);
+        while (cellGet(sc2) < 16) {
+            let v = fieldGet1F(smOut, cellGet(sr) * 16 + cellGet(sc2));
+            if (v <= 0.0 || v >= 1.0) cellSet(smOk, false) else ();
+            cellSet(rowSumV, cellGet(rowSumV) + v);
+            cellSet(sc2, cellGet(sc2) + 1)
+        };
+        if (!approxEq(cellGet(rowSumV), 1.0, 1.0e-4)) cellSet(smOk, false) else ();
+        cellSet(sr, cellGet(sr) + 1)
+    };
+    check(tag + " Tile Fused Row-Softmax (16x16)", cellGet(smOk));
+
+    // 3. CUDA wmma codegen check for Tile T16 T16 TF16
+    let cuWmmaSrc = traceToCudaSource("tile_wmma_f16", LaunchBlocks(32), () -> {
+        let a16 = field1DF16(Cpu, 256);
+        let b16 = field1DF16(Cpu, 256);
+        let c32 = field1DF(Cpu, 256);
+        let ha = useFieldF16(a16);
+        let hb = useFieldF16(b16);
+        let hc = useFieldF(c32);
+        let ta: Tile T16 T16 TF16 = loadTile(ha, i32(0), i32(0), i32(16));
+        let tb: Tile T16 T16 TF16 = loadTile(hb, i32(0), i32(0), i32(16));
+        let acc: Tile T16 T16 TF32 = tileZero();
+        let out = mma(ta, tb, acc);
+        storeTile(hc, i32(0), i32(0), i32(16), out)
+    });
+    check(tag + " CUDA wmma codegen (<mma.h> + mma_sync)",
+          strContains(cuWmmaSrc, "#include <mma.h>") && strContains(cuWmmaSrc, "nvcuda::wmma::mma_sync"))
+}
+
 def main(): Void = {
     printLn("=== kernel.gsa M1 + M2 + M3 Test Suite ===");
     testCudaCodegen();
@@ -1112,6 +1244,7 @@ def main(): Void = {
     testCanvasRender(Cpu, "CPU");
     testDlPrimitives(Cpu, "CPU");
     testErgonomicEdsl(Cpu, "CPU");
+    testTileMmaAndSoftmax(Cpu, "CPU");
     testAstraRegressions(Cpu, "CPU");
 
     if (metalAvailable()) {
@@ -1137,6 +1270,7 @@ def main(): Void = {
         testCanvasRender(gpu, "Metal");
         testDlPrimitives(gpu, "Metal");
         testErgonomicEdsl(gpu, "Metal");
+        testTileMmaAndSoftmax(gpu, "Metal");
         testAstraRegressions(gpu, "Metal")
     } else {
         printLn("[Metal not available on this host, skipping GPU checks]")
@@ -1163,6 +1297,7 @@ def main(): Void = {
         testCanvasRender(cu, "CUDA");
         testDlPrimitives(cu, "CUDA");
         testErgonomicEdsl(cu, "CUDA");
+        testTileMmaAndSoftmax(cu, "CUDA");
         testAstraRegressions(cu, "CUDA")
     } else {
         printLn("[CUDA not available on this host, skipping NVIDIA GPU checks]")
