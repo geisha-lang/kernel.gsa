@@ -24,6 +24,7 @@ use kernel.ir.{
     RVal, RvScalarF32, RvLitI32, RvUnary, RvBinary, RvSelect, RvLoadLocal, RvLoadBuf,
     RvLoadShared, RvWarpReduceSum, RvWarpReduceMax,
     Stmt, SLet, SAlloca, SStoreLocal, SStoreBuf, SStoreShared, SAtomic, SIf, SFor, SWhile, SBarrier,
+    STileFill, STileLoad, STileStore, STileMma, STileBin, STileBinScalar, STileUnary, STileRowReduce, STileRowBin,
     builderNew, builderCurrentBlock, builderFinish
 }
 
@@ -82,6 +83,15 @@ verified def checkStmtsDiff(stmts: Vec Stmt, readSlots: Vec Int, storeSlots: Vec
                     cellSet(err, Some("whileLoop is not supported by reverse-mode AD")),
                 SBarrier ->
                     cellSet(err, Some("barrier() is not supported by reverse-mode AD")),
+                STileFill(_, _) -> cellSet(err, Some("tile ops are not yet supported by reverse-mode AD")),
+                STileLoad(_, _, _, _, _, _, _, _, _) -> cellSet(err, Some("tile ops are not yet supported by reverse-mode AD")),
+                STileStore(_, _, _, _, _, _, _, _) -> cellSet(err, Some("tile ops are not yet supported by reverse-mode AD")),
+                STileMma(_, _, _, _) -> cellSet(err, Some("tile ops are not yet supported by reverse-mode AD")),
+                STileBin(_, _, _, _) -> cellSet(err, Some("tile ops are not yet supported by reverse-mode AD")),
+                STileBinScalar(_, _, _, _) -> cellSet(err, Some("tile ops are not yet supported by reverse-mode AD")),
+                STileUnary(_, _, _) -> cellSet(err, Some("tile ops are not yet supported by reverse-mode AD")),
+                STileRowReduce(_, _, _) -> cellSet(err, Some("tile ops are not yet supported by reverse-mode AD")),
+                STileRowBin(_, _, _, _) -> cellSet(err, Some("tile ops are not yet supported by reverse-mode AD")),
                 SStoreShared(_, _, _, _) ->
                     cellSet(err, Some("shared memory write is not supported by reverse-mode AD")),
                 SAtomic(op, _, ty, _, _) ->

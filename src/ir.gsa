@@ -103,6 +103,22 @@ pub data Stmt {
     SFor(Int, Int, Int, Int, Vec Stmt),
     SWhile(Vec Stmt, Int, Vec Stmt),
     SBarrier,
+    STileFill(Int, Int),
+    STileLoad(Int, Int, ScalarTy, Int, Int, Int, Int, Int, Int),
+    STileStore(Int, Int, ScalarTy, Int, Int, Int, Int, Int),
+    STileMma(Int, Int, Int, Int),
+    STileBin(BinOp, Int, Int, Int),
+    STileBinScalar(BinOp, Int, Int, Int),
+    STileUnary(UnaryOp, Int, Int),
+    STileRowReduce(Bool, Int, Int),
+    STileRowBin(BinOp, Int, Int, Int),
+}
+
+pub data TileDecl {
+    tileId: Int,
+    ty: ScalarTy,
+    rows: Int,
+    cols: Int,
 }
 
 pub data SharedDecl {
@@ -121,8 +137,10 @@ pub data KernelIR {
     launchMode: LaunchMode,
     bufTys: Vec ScalarTy,
     sharedDecls: Vec SharedDecl,
+    tileDecls: Vec TileDecl,
     numScalars: Int,
     hasBarrier: Bool,
+    hasTiles: Bool,
     body: Vec Stmt,
     signature: String,
 }
@@ -135,8 +153,10 @@ pub data KBuilder {
     bufTys: Vec ScalarTy,
     capturedBufs: Vec RawBuf,
     sharedDecls: Vec SharedDecl,
+    tileDecls: Vec TileDecl,
     scalarBits: Vec Int,
     hasBarrier: Cell Bool,
+    hasTiles: Cell Bool,
     blockStack: Vec (Vec Stmt),
 }
 
@@ -175,8 +195,10 @@ pub verified def builderNew(name: String, mode: LaunchMode): KBuilder = {
         bufTys: vecNew(),
         capturedBufs: vecNew(),
         sharedDecls: vecNew(),
+        tileDecls: vecNew(),
         scalarBits: vecNew(),
         hasBarrier: cellNew(false),
+        hasTiles: cellNew(false),
         blockStack: stack,
     }
 }
@@ -256,6 +278,14 @@ pub verified def addScalarI32(b: KBuilder, v: Int): Int = {
     let slot = vecLen(b.scalarBits);
     vecPush(b.scalarBits, v);
     slot
+}
+
+pub verified def allocTileDecl(b: KBuilder, ty: ScalarTy, rows: Int, cols: Int): Int = {
+    let tid = vecLen(b.tileDecls);
+    vecPush(b.tileDecls, TileDecl { tileId: tid, ty: ty, rows: rows, cols: cols });
+    cellSet(b.hasBarrier, true);
+    cellSet(b.hasTiles, true);
+    tid
 }
 
 pub verified def addSharedDecl(b: KBuilder, ty: ScalarTy, len: Int): Int = {
@@ -429,6 +459,65 @@ verified def sigStmts(sb: StringBuf, stmts: Vec Stmt): Void = {
                     bufPushStr(sb, "){"); sigStmts(sb, body); bufPushStr(sb, "}")
                 },
                 SBarrier -> bufPushStr(sb, "BAR;"),
+                STileFill(t, v) -> {
+                    bufPushStr(sb, "TF("); bufPushStr(sb, intToStr(t));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(v)); bufPushStr(sb, ");")
+                },
+                STileLoad(t, sl, ty, ro, co, st, vr, vc, pv) -> {
+                    bufPushStr(sb, "TL("); bufPushStr(sb, intToStr(t));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(sl));
+                    bufPushStr(sb, tyCode(ty));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(ro));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(co));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(st));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(vr));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(vc));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(pv)); bufPushStr(sb, ");")
+                },
+                STileStore(t, sl, ty, ro, co, st, vr, vc) -> {
+                    bufPushStr(sb, "TS("); bufPushStr(sb, intToStr(t));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(sl));
+                    bufPushStr(sb, tyCode(ty));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(ro));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(co));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(st));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(vr));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(vc)); bufPushStr(sb, ");")
+                },
+                STileMma(d, a, b2, c) -> {
+                    bufPushStr(sb, "TM("); bufPushStr(sb, intToStr(d));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(a));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(b2));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(c)); bufPushStr(sb, ");")
+                },
+                STileBin(op, d, l, r) -> {
+                    bufPushStr(sb, "TB("); bufPushStr(sb, binCode(op));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(d));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(l));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(r)); bufPushStr(sb, ");")
+                },
+                STileBinScalar(op, d, l, s) -> {
+                    bufPushStr(sb, "TBS("); bufPushStr(sb, binCode(op));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(d));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(l));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(s)); bufPushStr(sb, ");")
+                },
+                STileUnary(op, d, s) -> {
+                    bufPushStr(sb, "TU("); bufPushStr(sb, unaryCode(op));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(d));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(s)); bufPushStr(sb, ");")
+                },
+                STileRowReduce(isMax, d, s) -> {
+                    bufPushStr(sb, if (isMax) "TRM(" else "TRS(");
+                    bufPushStr(sb, intToStr(d));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(s)); bufPushStr(sb, ");")
+                },
+                STileRowBin(op, d, l, r) -> {
+                    bufPushStr(sb, "TRB("); bufPushStr(sb, binCode(op));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(d));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(l));
+                    bufPushStr(sb, ","); bufPushStr(sb, intToStr(r)); bufPushStr(sb, ");")
+                },
             },
             None -> (),
         };
@@ -471,6 +560,22 @@ pub verified def builderFinish(b: KBuilder): KernelIR = {
         };
         cellSet(j, cellGet(j) + 1)
     };
+    bufPushStr(sb, "|TI:");
+    let nt = vecLen(b.tileDecls);
+    let k = cellNew(0);
+    while (cellGet(k) < nt) {
+        match vecGet(b.tileDecls, cellGet(k)) {
+            Some(td) -> {
+                bufPushStr(sb, tyCode(td.ty));
+                bufPushStr(sb, intToStr(td.rows));
+                bufPushStr(sb, "x");
+                bufPushStr(sb, intToStr(td.cols));
+                bufPushStr(sb, ",")
+            },
+            None -> (),
+        };
+        cellSet(k, cellGet(k) + 1)
+    };
     bufPushStr(sb, "|SC:");
     bufPushStr(sb, intToStr(vecLen(b.scalarBits)));
     bufPushStr(sb, "|");
@@ -481,8 +586,10 @@ pub verified def builderFinish(b: KBuilder): KernelIR = {
         launchMode: b.launchMode,
         bufTys: b.bufTys,
         sharedDecls: b.sharedDecls,
+        tileDecls: b.tileDecls,
         numScalars: vecLen(b.scalarBits),
         hasBarrier: cellGet(b.hasBarrier),
+        hasTiles: cellGet(b.hasTiles),
         body: body,
         signature: sig,
     }
