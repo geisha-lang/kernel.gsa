@@ -36,7 +36,7 @@ pub def totalTraceCount(): Int = cellGet(gTraceCount)
 
 pub data CompiledKernel {
     dev: Device,
-    handle: Ptr,
+    handle: Option Ptr,
     cudaFn: Int64,
     rawBufs: Vec RawBuf,
     gpuBufs: Vec (Option ForeignPtr),
@@ -77,21 +77,23 @@ pub def clearGpuKernelCaches(): Void = {
     cellSet(gCudaKernels, strMapNew())
 }
 
-def getOrCompileMetal(ir: KernelIR): Ptr = match strMapGet(cellGet(gMslPipelines), ir.signature) {
+def getOrCompileMetal(ir: KernelIR): Option Ptr = match strMapGet(cellGet(gMslPipelines), ir.signature) {
     Some(pso) -> {
         cellSet(gMslCacheHits, cellGet(gMslCacheHits) + 1);
-        pso
+        Some(pso)
     },
     None -> {
         if (vecLen(gMslOwnedList) >= gCacheMaxEntries) clearGpuKernelCaches() else ();
         let src = emitMslKernel(ir);
-        let pso = metalCompileKernel(src, "k_main");
-        if (!ptrIsNull(pso)) {
-            strMapInsert(cellGet(gMslPipelines), ir.signature, pso);
-            vecPush(gMslOwnedList, pso);
-            cellSet(gMslCompileCount, cellGet(gMslCompileCount) + 1)
-        } else ();
-        pso
+        match metalCompileKernel(src, "k_main") {
+            Some(pso) -> {
+                strMapInsert(cellGet(gMslPipelines), ir.signature, pso);
+                vecPush(gMslOwnedList, pso);
+                cellSet(gMslCompileCount, cellGet(gMslCompileCount) + 1);
+                Some(pso)
+            },
+            None -> None,
+        }
     },
 }
 
@@ -116,15 +118,15 @@ def getOrCompileCuda(devId: Int, ir: KernelIR): Int64 = {
     }
 }
 
-def compileHandlesForDevice(dev: Device, ir: KernelIR): (Ptr, Int64) = match dev {
+def compileHandlesForDevice(dev: Device, ir: KernelIR): (Option Ptr, Int64) = match dev {
     Metal(_) -> (getOrCompileMetal(ir), intToI64(0)),
-    Cuda(id) -> (ptrNull(), getOrCompileCuda(id, ir)),
+    Cuda(id) -> (None, getOrCompileCuda(id, ir)),
     Cpu -> (cpuCompileKernel(ir), intToI64(0)),
 }
 
 verified def packCompiled(
     dev: Device,
-    handle: Ptr,
+    handle: Option Ptr,
     cudaFn: Int64,
     bufs: Vec RawBuf,
     scalarBits: Vec Int,
@@ -244,7 +246,7 @@ pub def compileWithGrad(
     Err(reason) -> {
         printLn("[kernel.ad] FATAL: cannot differentiate kernel '" + name + "': " + reason);
         sys.proc.exit(1);
-        let empty = packCompiled(dev, ptrNull(), intToI64(0), vecNew(), vecNew(), 0, 1, 1, false);
+        let empty = packCompiled(dev, None, intToI64(0), vecNew(), vecNew(), 0, 1, 1, false);
         (empty, empty)
     },
 }
@@ -256,7 +258,10 @@ pub def traceToCudaSource(name: String, mode: LaunchMode, buildFn: () -> Void): 
 }
 
 pub def dispatch(k: CompiledKernel): Void = match k.dev {
-    Metal(_) -> metalDispatch(k.handle, k.gpuBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups),
+    Metal(_) -> match k.handle {
+        Some(h) -> metalDispatch(h, k.gpuBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups),
+        None -> (),
+    },
     Cuda(id) -> {
         let i = cellNew(0);
         let n = vecLen(k.rawBufs);
@@ -269,7 +274,10 @@ pub def dispatch(k: CompiledKernel): Void = match k.dev {
         };
         cudaDispatchDev(id, k.cudaFn, k.cudaBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups)
     },
-    Cpu -> cpuDispatch(k.handle, k.cpuBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups),
+    Cpu -> match k.handle {
+        Some(h) -> cpuDispatch(h, k.cpuBufs, k.scalarBits, k.gridX, k.gridY, k.blockSize, k.byGroups),
+        None -> (),
+    },
 }
 
 pub def launchElements(dev: Device, name: String, count: Int, buildFn: () -> Void): Void =

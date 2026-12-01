@@ -820,10 +820,10 @@ def cacheDir(): String = match getEnv("HOME") {
     None -> "/tmp/geisha_kernel_cache",
 }
 
-pub def cpuCompileKernel(ir: KernelIR): Ptr = match strMapGet(gCpuHandles, ir.signature) {
+pub def cpuCompileKernel(ir: KernelIR): Option Ptr = match strMapGet(gCpuHandles, ir.signature) {
     Some(fnPtr) -> {
         cellSet(gCpuCacheHits, cellGet(gCpuCacheHits) + 1);
-        fnPtr
+        Some(fnPtr)
     },
     None -> {
         let dir = cacheDir();
@@ -861,16 +861,16 @@ pub def cpuCompileKernel(ir: KernelIR): Ptr = match strMapGet(gCpuHandles, ir.si
         match dlOpen(libPath) {
             None -> {
                 printLn("[kernel.cpu] dlOpen failed for " + libPath);
-                ptrNull()
+                None
             },
             Some(h) -> match dlSym(h, "k_main") {
                 None -> {
                     printLn("[kernel.cpu] dlSym(k_main) failed for " + libPath);
-                    ptrNull()
+                    None
                 },
                 Some(fp) -> {
                     strMapInsert(gCpuHandles, ir.signature, fp);
-                    fp
+                    Some(fp)
                 },
             },
         }
@@ -886,7 +886,7 @@ pub def cpuDispatch(
     gridY: Int,
     blockSize: Int,
     byGroups: Bool
-): Void = if (ptrIsNull(fnPtr) || gridX <= 0 || gridY <= 0) () else {
+): Void = if (gridX <= 0 || gridY <= 0) () else {
     let nBufs = vecLen(cpuBufs);
     let bufBytes = if (nBufs > 0) nBufs * 8 else 8;
     let nSc = vecLen(scalarBits);
