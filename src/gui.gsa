@@ -14,7 +14,7 @@ use kernel.edsl.{
 }
 use kernel.field.{FieldI, HandleI, field1DI, fieldZeroI, useFieldI, write1I}
 
-extern "fopen" def c_fopen(path: String, mode: String): Ptr
+extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
 extern "fwrite" def c_fwrite(buf: ScopedPtr, size: Int64, count: Int64, fp: Ptr): Int64
 extern "fclose" def c_fclose(fp: Ptr): Int
 
@@ -93,40 +93,41 @@ verified def safeStrByteAt(s: String, idx: Int): Int =
 // Fast binary PPM (P6) export directly from Unified Memory Canvas (zero intermediate string allocs).
 pub def canvasSavePpm(c: Canvas, path: String): Bool = {
     rawBufSyncToHost(c.pixels.buf);
-    let fp = c_fopen(path, "wb");
-    if (ptrIsNull(fp)) false
-    else {
-        let hdr = "P6\n" + intToStr(c.width) + " " + intToStr(c.height) + "\n255\n";
-        let hdrLen = strLen(hdr);
-        withAlloca(64, (hSp) -> {
-            let hi = cellNew(0);
-            while (cellGet(hi) < hdrLen) {
-                scopedPtrSetByte(hSp, cellGet(hi), safeStrByteAt(hdr, cellGet(hi)));
-                cellSet(hi, cellGet(hi) + 1)
-            };
-            let _ = c_fwrite(hSp, intToI64(1), intToI64(hdrLen), fp);
-            ()
-        });
-        let nPx = c.width * c.height;
-        let rgbBuf = foreignPtrAlloc(intToI64(nPx * 3));
-        withForeignPtr(c.pixels.buf.cpuPtr, (srcSp) ->
-            withForeignPtr(rgbBuf, (dstSp) -> {
-                let i = cellNew(0);
-                while (cellGet(i) < nPx) {
-                    let idx = cellGet(i);
-                    let px = scopedPtrReadI32Le(srcSp, idx * 4);
-                    let o = idx * 3;
-                    scopedPtrSetByte(dstSp, o,     px & 255);
-                    scopedPtrSetByte(dstSp, o + 1, (px >> 8) & 255);
-                    scopedPtrSetByte(dstSp, o + 2, (px >> 16) & 255);
-                    cellSet(i, idx + 1)
+    match c_fopen(path, "wb") {
+        None -> false,
+        Some(fp) -> {
+            let hdr = "P6\n" + intToStr(c.width) + " " + intToStr(c.height) + "\n255\n";
+            let hdrLen = strLen(hdr);
+            withAlloca(64, (hSp) -> {
+                let hi = cellNew(0);
+                while (cellGet(hi) < hdrLen) {
+                    scopedPtrSetByte(hSp, cellGet(hi), safeStrByteAt(hdr, cellGet(hi)));
+                    cellSet(hi, cellGet(hi) + 1)
                 };
-                let _ = c_fwrite(dstSp, intToI64(1), intToI64(nPx * 3), fp);
+                let _ = c_fwrite(hSp, intToI64(1), intToI64(hdrLen), fp);
                 ()
-            })
-        );
-        let _ = c_fclose(fp);
-        true
+            });
+            let nPx = c.width * c.height;
+            let rgbBuf = foreignPtrAlloc(intToI64(nPx * 3));
+            withForeignPtr(c.pixels.buf.cpuPtr, (srcSp) ->
+                withForeignPtr(rgbBuf, (dstSp) -> {
+                    let i = cellNew(0);
+                    while (cellGet(i) < nPx) {
+                        let idx = cellGet(i);
+                        let px = scopedPtrReadI32Le(srcSp, idx * 4);
+                        let o = idx * 3;
+                        scopedPtrSetByte(dstSp, o,     px & 255);
+                        scopedPtrSetByte(dstSp, o + 1, (px >> 8) & 255);
+                        scopedPtrSetByte(dstSp, o + 2, (px >> 16) & 255);
+                        cellSet(i, idx + 1)
+                    };
+                    let _ = c_fwrite(dstSp, intToI64(1), intToI64(nPx * 3), fp);
+                    ()
+                })
+            );
+            let _ = c_fclose(fp);
+            true
+        },
     }
 }
 
@@ -143,6 +144,7 @@ extern "objc_msgSend" def g_msg0_v(obj: Ptr, sel: Ptr): Void
 extern "objc_msgSend" def g_msg0_i(obj: Ptr, sel: Ptr): Int
 extern "objc_msgSend" def g_msg1_p(obj: Ptr, sel: Ptr, a: Ptr): Ptr
 extern "objc_msgSend" def g_msg1_v_p(obj: Ptr, sel: Ptr, a: Ptr): Void
+extern "objc_msgSend" def g_msg1_v_o(obj: Ptr, sel: Ptr, a: Option Ptr): Void
 extern "objc_msgSend" def g_msg1_v_i(obj: Ptr, sel: Ptr, a: Int): Void
 extern "objc_msgSend" def g_msg1_str(obj: Ptr, sel: Ptr, s: String): Ptr
 extern "objc_msgSend" def g_msg4_init_win(
@@ -151,17 +153,17 @@ extern "objc_msgSend" def g_msg4_init_win(
     styleMask: Int64, backing: Int64, deferFlag: Int
 ): Ptr
 extern "objc_msgSend" def g_msg4_next_event(
-    obj: Ptr, sel: Ptr, mask: Int64, untilDate: Ptr, mode: Ptr, dequeue: Int
-): Ptr
+    obj: Ptr, sel: Ptr, mask: Int64, untilDate: Option Ptr, mode: Ptr, dequeue: Int
+): Option Ptr
 
 extern "CGColorSpaceCreateDeviceRGB" def c_cg_rgb(): Ptr
 extern "CGColorSpaceRelease" def c_cg_cs_release(cs: Ptr): Void
-extern "CGDataProviderCreateWithData" def c_cg_provider(info: Ptr, buf: ScopedPtr, size: Int64, releaseCb: Ptr): Ptr
+extern "CGDataProviderCreateWithData" def c_cg_provider(info: Option Ptr, buf: ScopedPtr, size: Int64, releaseCb: Option Ptr): Ptr
 extern "CGDataProviderRelease" def c_cg_provider_release(p: Ptr): Void
 extern "CGImageCreate" def c_cg_image_create(
     w: Int64, h: Int64, bpc: Int64, bpp: Int64, bpr: Int64,
     cs: Ptr, bitmapInfo: Int, provider: Ptr,
-    decode: Ptr, shouldInterp: Int, intent: Int
+    decode: Option Ptr, shouldInterp: Int, intent: Int
 ): Ptr
 extern "CGImageRelease" def c_cg_image_release(img: Ptr): Void
 
@@ -195,7 +197,7 @@ pub def guiOpen(title: String, width: Int, height: Int): GuiWindow = {
     let view = g_msg0(win, g_sel("contentView"));
     g_msg1_v_i(view, g_sel("setWantsLayer:"), 1);
     let layer = g_msg0(view, g_sel("layer"));
-    g_msg1_v_p(win, g_sel("makeKeyAndOrderFront:"), ptrNull());
+    g_msg1_v_o(win, g_sel("makeKeyAndOrderFront:"), None);
     g_msg1_v_i(app, g_sel("activateIgnoringOtherApps:"), 1);
     let cs = c_cg_rgb();
     g_pool_pop(pool);
@@ -211,11 +213,11 @@ pub def guiPresent(win: GuiWindow, canvas: Canvas): Void = {
     let bpr = w64 * intToI64(4);
     let nbytes = bpr * h64;
     withForeignPtr(canvas.pixels.buf.cpuPtr, (sp) -> {
-        let prov = c_cg_provider(ptrNull(), sp, nbytes, ptrNull());
+        let prov = c_cg_provider(None, sp, nbytes, None);
         // kCGBitmapByteOrder32Big(0) | kCGImageAlphaNoneSkipLast(5) -> RGBA8888 matches packRgb!
         let img = c_cg_image_create(
             w64, h64, intToI64(8), intToI64(32), bpr,
-            win.colorSpace, 5, prov, ptrNull(), 0, 0
+            win.colorSpace, 5, prov, None, 0, 0
         );
         g_msg1_v_p(win.layer, g_sel("setContents:"), img);
         c_cg_image_release(img);
@@ -230,13 +232,14 @@ pub def guiPoll(win: GuiWindow): Bool = {
     let defaultMode = gNsStr("kCFRunLoopDefaultMode");
     let keepLoop = cellNew(true);
     while (cellGet(keepLoop)) {
-        let ev = g_msg4_next_event(
+        match g_msg4_next_event(
             win.app,
             g_sel("nextEventMatchingMask:untilDate:inMode:dequeue:"),
-            intToI64(-1), ptrNull(), defaultMode, 1
-        );
-        if (ptrIsNull(ev)) cellSet(keepLoop, false)
-        else g_msg1_v_p(win.app, g_sel("sendEvent:"), ev)
+            intToI64(-1), None, defaultMode, 1
+        ) {
+            None -> cellSet(keepLoop, false),
+            Some(ev) -> g_msg1_v_p(win.app, g_sel("sendEvent:"), ev),
+        }
     };
     let visible = g_msg0_i(win.window, g_sel("isVisible"));
     g_pool_pop(pool);

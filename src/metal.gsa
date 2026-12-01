@@ -3,32 +3,33 @@
 
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet}
+use sys.ffi.dlSymDefault
 use kernel.grid.safeBufCount
 
-extern "MTLCreateSystemDefaultDevice" def c_mtl_default_device(): Ptr
+extern "MTLCreateSystemDefaultDevice" def c_mtl_default_device(): Option Ptr
 extern "objc_getClass" def c_objc_class(name: String): Ptr
 extern "sel_registerName" def c_sel(name: String): Ptr
 extern "objc_autoreleasePoolPush" def c_pool_push(): Ptr
 extern "objc_autoreleasePoolPop" def c_pool_pop(pool: Ptr): Void
-extern "dlsym" def c_dlsym(handle: Ptr, sym: String): Ptr
 extern noalloc "gc_foreign_ptr_get" def c_fp_raw(fp: ForeignPtr): Ptr
 
 extern "objc_msgSend" def msg0(obj: Ptr, sel: Ptr): Ptr
 extern "objc_msgSend" def msg0_v(obj: Ptr, sel: Ptr): Void
 extern "objc_msgSend" def msg1_p(obj: Ptr, sel: Ptr, a: Ptr): Ptr
+extern "objc_msgSend" def msg1_p_opt(obj: Ptr, sel: Ptr, a: Ptr): Option Ptr
 extern "objc_msgSend" def msg1_v_p(obj: Ptr, sel: Ptr, a: Ptr): Void
 extern "objc_msgSend" def msg1_str(obj: Ptr, sel: Ptr, s: String): Ptr
 extern "objc_msgSend" def msg2_i64(obj: Ptr, sel: Ptr, a: Int64, b: Int64): Ptr
-extern "objc_msgSend" def msg2_pp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr): Ptr
-extern "objc_msgSend" def msg3_ppsp(obj: Ptr, sel: Ptr, a: Ptr, b: Ptr, c: ScopedPtr): Ptr
-extern "objc_msgSend" def msg3_v_pi64i64(obj: Ptr, sel: Ptr, a: Ptr, b: Int64, c: Int64): Void
+extern "objc_msgSend" def msg2_po_opt(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr): Option Ptr
+extern "objc_msgSend" def msg3_pop_opt(obj: Ptr, sel: Ptr, a: Ptr, b: Option Ptr, c: ScopedPtr): Option Ptr
+extern "objc_msgSend" def msg3_v_pi64i64(obj: Ptr, sel: Ptr, a: Option Ptr, b: Int64, c: Int64): Void
 extern "objc_msgSend" def msg3_v_spi64i64(obj: Ptr, sel: Ptr, a: ScopedPtr, b: Int64, c: Int64): Void
 extern "objc_msgSend" def msg2_v_spsp(obj: Ptr, sel: Ptr, a: ScopedPtr, b: ScopedPtr): Void
 
 data MetalCtx {
     device: Ptr,
     queue: Ptr,
-    objcReleaseFn: Ptr,
+    objcReleaseFn: Option Ptr,
     pendingCmd: Cell (Option Ptr),
     lastCommitted: Cell (Option Ptr),
     keepAlive: Vec ForeignPtr,
@@ -46,25 +47,27 @@ def getMetalCtx(): Option MetalCtx =
     else {
         cellSet(gMetalInited, true);
         let pool = c_pool_push();
-        let dev = c_mtl_default_device();
-        if (ptrIsNull(dev)) {
-            c_pool_pop(pool);
-            None
-        } else {
-            let queue = msg0(dev, c_sel("newCommandQueue"));
-            let relFn = c_dlsym(ptrNull(), "objc_release");
-            let ctx = MetalCtx {
-                device: dev,
-                queue: queue,
-                objcReleaseFn: relFn,
-                pendingCmd: cellNew(None),
-                lastCommitted: cellNew(None),
-                keepAlive: vecNew(),
-                committedKeepAlive: vecNew(),
-            };
-            cellSet(gMetalCtx, Some(ctx));
-            c_pool_pop(pool);
-            Some(ctx)
+        match c_mtl_default_device() {
+            None -> {
+                c_pool_pop(pool);
+                None
+            },
+            Some(dev) -> {
+                let queue = msg0(dev, c_sel("newCommandQueue"));
+                let relFn = dlSymDefault("objc_release");
+                let ctx = MetalCtx {
+                    device: dev,
+                    queue: queue,
+                    objcReleaseFn: relFn,
+                    pendingCmd: cellNew(None),
+                    lastCommitted: cellNew(None),
+                    keepAlive: vecNew(),
+                    committedKeepAlive: vecNew(),
+                };
+                cellSet(gMetalCtx, Some(ctx));
+                c_pool_pop(pool);
+                Some(ctx)
+            },
         }
     }
 
@@ -75,35 +78,33 @@ pub def metalAvailable(): Bool = match getMetalCtx() {
 
 // Expose raw MTLDevice / MTLCommandQueue handles so sibling libraries (e.g. tensor.gsa)
 // can share a single FIFO Metal command queue without CPU sync stalls.
-pub def metalRawDevice(): Ptr = match getMetalCtx() {
-    Some(ctx) -> ctx.device,
-    None -> ptrNull(),
+pub def metalRawDevice(): Option Ptr = match getMetalCtx() {
+    Some(ctx) -> Some(ctx.device),
+    None -> None,
 }
 
-pub def metalRawQueue(): Ptr = match getMetalCtx() {
-    Some(ctx) -> ctx.queue,
-    None -> ptrNull(),
+pub def metalRawQueue(): Option Ptr = match getMetalCtx() {
+    Some(ctx) -> Some(ctx.queue),
+    None -> None,
 }
 
-pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void =
-    if (ptrIsNull(dev) || ptrIsNull(queue)) ()
-    else {
-        metalSync();
-        let relFn = c_dlsym(ptrNull(), "objc_release");
-        let _ = msg0(dev, c_sel("retain"));
-        let _ = msg0(queue, c_sel("retain"));
-        let ctx = MetalCtx {
-            device: dev,
-            queue: queue,
-            objcReleaseFn: relFn,
-            pendingCmd: cellNew(None),
-            lastCommitted: cellNew(None),
-            keepAlive: vecNew(),
-            committedKeepAlive: vecNew(),
-        };
-        cellSet(gMetalInited, true);
-        cellSet(gMetalCtx, Some(ctx))
-    }
+pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void = {
+    metalSync();
+    let relFn = dlSymDefault("objc_release");
+    let _ = msg0(dev, c_sel("retain"));
+    let _ = msg0(queue, c_sel("retain"));
+    let ctx = MetalCtx {
+        device: dev,
+        queue: queue,
+        objcReleaseFn: relFn,
+        pendingCmd: cellNew(None),
+        lastCommitted: cellNew(None),
+        keepAlive: vecNew(),
+        committedKeepAlive: vecNew(),
+    };
+    cellSet(gMetalInited, true);
+    cellSet(gMetalCtx, Some(ctx))
+}
 
 // Commit any pending Metal command buffer without blocking CPU (enables strict FIFO ordering
 // across libraries sharing the same MTLCommandQueue).
@@ -135,7 +136,7 @@ pub def metalFlush(): Void = match getMetalCtx() {
 }
 
 pub def metalReleasePipeline(pso: Ptr): Void =
-    if (ptrIsNull(pso)) () else msg0_v(pso, c_sel("release"))
+    msg0_v(pso, c_sel("release"))
 
 def ensureCmdBuf(ctx: MetalCtx): Ptr = match cellGet(ctx.pendingCmd) {
     Some(cb) -> cb,
@@ -171,46 +172,51 @@ pub def metalAllocShared(nbytes: Int64): (ForeignPtr, Option ForeignPtr) = match
         let sz = if (nbytes > intToI64(0)) nbytes else intToI64(64);
         let mtlBuf = msg2_i64(ctx.device, c_sel("newBufferWithLength:options:"), sz, intToI64(0));
         let contentsPtr = msg0(mtlBuf, c_sel("contents"));
-        let gpuOwner = foreignPtrNew(mtlBuf, ctx.objcReleaseFn, sz);
-        let cpuView = foreignPtrNew(contentsPtr, ptrNull(), intToI64(0));
+        let gpuOwner = match ctx.objcReleaseFn {
+            Some(rel) -> foreignPtrNew(mtlBuf, rel, sz),
+            None -> foreignPtrBorrowed(mtlBuf),
+        };
+        let cpuView = foreignPtrBorrowed(contentsPtr);
         (cpuView, Some(gpuOwner))
     },
 }
 
-def unwrapGpuBuf(ctx: MetalCtx, gpuOpt: Option ForeignPtr): Ptr = match gpuOpt {
+def unwrapGpuBuf(ctx: MetalCtx, gpuOpt: Option ForeignPtr): Option Ptr = match gpuOpt {
     Some(fp) -> {
         vecPush(ctx.keepAlive, fp);
-        c_fp_raw(fp)
+        Some(c_fp_raw(fp))
     },
-    None -> ptrNull(),
+    None -> None,
 }
 
-pub def metalCompileKernel(src: String, fnName: String): Ptr = match getMetalCtx() {
-    None -> ptrNull(),
+pub def metalCompileKernel(src: String, fnName: String): Option Ptr = match getMetalCtx() {
+    None -> None,
     Some(ctx) -> {
         let pool = c_pool_push();
         let srcNs = nsString(src);
         let res = withAlloca(8, (errSp) -> {
             scopedPtrWriteI64Le(errSp, intToI64(0), intToI64(0));
-            let lib = msg3_ppsp(ctx.device, c_sel("newLibraryWithSource:options:error:"), srcNs, ptrNull(), errSp);
-            if (ptrIsNull(lib)) {
-                let errI64 = scopedPtrReadI64Le(errSp, intToI64(0));
-                if (errI64 != intToI64(0)) {
-                    printLn("[kernel.metal] MSL compilation failed for " + fnName)
-                } else ();
-                ptrNull()
-            } else {
-                let fnObj = msg1_p(lib, c_sel("newFunctionWithName:"), nsString(fnName));
-                if (ptrIsNull(fnObj)) {
-                    msg0_v(lib, c_sel("release"));
-                    printLn("[kernel.metal] MSL function not found: " + fnName);
-                    ptrNull()
-                } else {
-                    let pso = msg2_pp(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, ptrNull());
-                    msg0_v(fnObj, c_sel("release"));
-                    msg0_v(lib, c_sel("release"));
-                    pso
-                }
+            match msg3_pop_opt(ctx.device, c_sel("newLibraryWithSource:options:error:"), srcNs, None, errSp) {
+                None -> {
+                    let errI64 = scopedPtrReadI64Le(errSp, intToI64(0));
+                    if (errI64 != intToI64(0)) {
+                        printLn("[kernel.metal] MSL compilation failed for " + fnName)
+                    } else ();
+                    None
+                },
+                Some(lib) -> match msg1_p_opt(lib, c_sel("newFunctionWithName:"), nsString(fnName)) {
+                    None -> {
+                        msg0_v(lib, c_sel("release"));
+                        printLn("[kernel.metal] MSL function not found: " + fnName);
+                        None
+                    },
+                    Some(fnObj) -> {
+                        let pso = msg2_po_opt(ctx.device, c_sel("newComputePipelineStateWithFunction:error:"), fnObj, None);
+                        msg0_v(fnObj, c_sel("release"));
+                        msg0_v(lib, c_sel("release"));
+                        pso
+                    },
+                },
             }
         });
         c_pool_pop(pool);
@@ -261,7 +267,7 @@ pub def metalDispatch(
     byGroups: Bool
 ): Void = match getMetalCtx() {
     None -> (),
-    Some(ctx) -> if (ptrIsNull(pso) || gridX <= 0 || gridY <= 0 || blockSize <= 0) () else {
+    Some(ctx) -> if (gridX <= 0 || gridY <= 0 || blockSize <= 0) () else {
         let pool = c_pool_push();
         let cb = ensureCmdBuf(ctx);
         let enc = msg0(cb, c_sel("computeCommandEncoder"));
