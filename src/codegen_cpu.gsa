@@ -29,9 +29,20 @@ use kernel.ir.{
 
 // Uniform C ABI for all compiled CPU kernels:
 //   void k_main(void** bufs, const uint32_t* sc, int32_t start_x, int32_t end_x, int32_t grid_x, int32_t block_size)
-extern "rename" def c_rename(oldPath: String, newPath: String): Int
+extern "rename" def c_raw_rename(oldPath: String, newPath: String): Int32
+def c_rename(oldPath: String, newPath: String): Int = i32ToInt(c_raw_rename(oldPath, newPath))
 
-extern ptr noalloc def call_cpu_kernel(
+extern ptr noalloc def c_raw_call_cpu_kernel(
+    fnPtr: Ptr,
+    bufs: ScopedPtr,
+    scalars: ScopedPtr,
+    gridX: Int32,
+    gridY: Int32,
+    blockSize: Int32,
+    parThreshold: Int32
+): Void
+
+def call_cpu_kernel(
     fnPtr: Ptr,
     bufs: ScopedPtr,
     scalars: ScopedPtr,
@@ -39,7 +50,10 @@ extern ptr noalloc def call_cpu_kernel(
     gridY: Int,
     blockSize: Int,
     parThreshold: Int
-): Void
+): Void = c_raw_call_cpu_kernel(
+    fnPtr, bufs, scalars,
+    intToI32(gridX), intToI32(gridY), intToI32(blockSize), intToI32(parThreshold)
+)
 
 verified def cTy(ty: ScalarTy): String
     ensures r -> strLen(r) >= 4
