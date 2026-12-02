@@ -144,7 +144,10 @@ verified def packCompiled(
         match vecGet(bufs, cellGet(i)) {
             Some(rb) -> {
                 vecPush(gpuBufs, rb.gpuOwner);
-                vecPush(cpuBufs, rb.cpuPtr);
+                match cellGet(rb.cpuPtr) {
+                    Some(fp) -> vecPush(cpuBufs, fp),
+                    None -> (),
+                };
                 vecPush(cudaBufs, rb.cudaDevPtr)
             },
             None -> (),

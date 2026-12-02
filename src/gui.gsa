@@ -8,7 +8,7 @@
 
 use std.option.{Option, Some, None}
 use std.str.intToStr
-use kernel.device.{Device, rawBufSyncToHost}
+use kernel.device.{Device, rawBufSyncToHost, rawBufHostPtr}
 use kernel.edsl.{
     ExprF, ExprI, f32, i32, f2i, kClampF, bitOr, shlI, geI, ltI, andB, ifThen, forRange
 }
@@ -109,7 +109,7 @@ pub def canvasSavePpm(c: Canvas, path: String): Bool = {
             });
             let nPx = c.width * c.height;
             let rgbBuf = foreignPtrAlloc(intToI64(nPx * 3));
-            withForeignPtr(c.pixels.buf.cpuPtr, (srcSp) ->
+            withForeignPtr(rawBufHostPtr(c.pixels.buf), (srcSp) ->
                 withForeignPtr(rgbBuf, (dstSp) -> {
                     let i = cellNew(0);
                     while (cellGet(i) < nPx) {
@@ -212,7 +212,7 @@ pub def guiPresent(win: GuiWindow, canvas: Canvas): Void = {
     let h64 = intToI64(canvas.height);
     let bpr = w64 * intToI64(4);
     let nbytes = bpr * h64;
-    withForeignPtr(canvas.pixels.buf.cpuPtr, (sp) -> {
+    withForeignPtr(rawBufHostPtr(canvas.pixels.buf), (sp) -> {
         let prov = c_cg_provider(None, sp, nbytes, None);
         // kCGBitmapByteOrder32Big(0) | kCGImageAlphaNoneSkipLast(5) -> RGBA8888 matches packRgb!
         let img = c_cg_image_create(

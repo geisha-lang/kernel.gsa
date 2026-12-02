@@ -129,16 +129,33 @@ pub def syncDevice(dev: Device): Void = match dev {
 // Raw element buffer:
 // - CPU   : GC-managed ForeignPtr
 // - Metal : Unified Memory MTLBuffer (zero-copy CPU/GPU)
-// - CUDA  : Host mirror + lazy-sync CUdeviceptr (auto H2D before launch, auto D2H before host read)
+// - CUDA  : Lazy host mirror + lazy-sync CUdeviceptr (auto H2D before launch, auto D2H before host read)
 pub data RawBuf {
     dev: Device,
     len: Int,
     elemBytes: Int,
-    cpuPtr: ForeignPtr,
+    cpuPtr: Cell (Option ForeignPtr),
     gpuOwner: Option ForeignPtr,
     cudaDevPtr: Int64,
     hostDirty: Cell Bool,
     devDirty: Cell Bool,
+}
+
+// Whether a host-side mirror buffer is currently allocated.
+pub def rawBufHasHostMirror(buf: RawBuf): Bool = match cellGet(buf.cpuPtr) {
+    Some(_) -> true,
+    None -> false,
+}
+
+// Return the host-side ForeignPtr, lazily allocating it for external CUDA buffers on first host access.
+pub def rawBufHostPtr(buf: RawBuf): ForeignPtr = match cellGet(buf.cpuPtr) {
+    Some(fp) -> fp,
+    None -> {
+        let nbytes = intToI64(buf.len) * intToI64(buf.elemBytes);
+        let fp = foreignPtrAlloc(nbytes);
+        cellSet(buf.cpuPtr, Some(fp));
+        fp
+    },
 }
 
 pub def rawBufNewBytes(dev: Device, len: Int, elemBytes: Int): RawBuf = {
@@ -159,7 +176,7 @@ pub def rawBufNewBytes(dev: Device, len: Int, elemBytes: Int): RawBuf = {
         dev: dev,
         len: n,
         elemBytes: elemBytes,
-        cpuPtr: cpuFp,
+        cpuPtr: cellNew(Some(cpuFp)),
         gpuOwner: gpuOpt,
         cudaDevPtr: cuPtr,
         hostDirty: cellNew(false),
@@ -175,16 +192,16 @@ pub def rawBufNew(dev: Device, len: Int): RawBuf =
 pub def rawBufNew16(dev: Device, len: Int): RawBuf =
     rawBufNewBytes(dev, len, 2)
 
-// Wrap an external CUDA device buffer (e.g. from `tensor.gsa`'s `t.buf`), allocating a separate
-// host mirror so host accessors safely D2H instead of dereferencing a CUdeviceptr on CPU.
+// Wrap an external CUDA device buffer (e.g. from `tensor.gsa`'s `t.buf`).
+// The host mirror (`cpuPtr`) is lazily allocated on first host read/write/export so
+// device-only kernel launches incur zero CPU allocation/memset/GC overhead.
 pub def rawBufFromExternalCuda(devId: Int, len: Int, elemBytes: Int, devPtrFp: ForeignPtr): RawBuf = {
     let n = safeBufCount(len);
-    let nbytes = intToI64(n) * intToI64(elemBytes);
     RawBuf {
         dev: Cuda(devId),
         len: n,
         elemBytes: elemBytes,
-        cpuPtr: foreignPtrAlloc(nbytes),
+        cpuPtr: cellNew(None),
         gpuOwner: Some(devPtrFp),
         cudaDevPtr: c_fp_raw_i64(devPtrFp),
         hostDirty: cellNew(false),
@@ -198,7 +215,7 @@ pub def rawBufFromExternal(dev: Device, len: Int, cpuPtr: ForeignPtr, gpuOwner: 
         dev: dev,
         len: len,
         elemBytes: 4,
-        cpuPtr: cpuPtr,
+        cpuPtr: cellNew(Some(cpuPtr)),
         gpuOwner: gpuOwner,
         cudaDevPtr: intToI64(0),
         hostDirty: cellNew(false),
@@ -208,7 +225,7 @@ pub def rawBufFromExternal(dev: Device, len: Int, cpuPtr: ForeignPtr, gpuOwner: 
 
 pub def rawBufExport(buf: RawBuf): (Device, Int, ForeignPtr, Option ForeignPtr) = {
     rawBufSyncToHost(buf);
-    (buf.dev, buf.len, buf.cpuPtr, buf.gpuOwner)
+    (buf.dev, buf.len, rawBufHostPtr(buf), buf.gpuOwner)
 }
 
 // Export the CUDA device pointer (flushing any pending host writes H2D first).
@@ -221,8 +238,13 @@ pub def rawBufExportCuda(buf: RawBuf): Int64 = {
 pub def rawBufSyncToDevice(buf: RawBuf): Void = match buf.dev {
     Cuda(id) -> {
         if (cellGet(buf.hostDirty)) {
-            let nbytes = intToI64(buf.len) * intToI64(buf.elemBytes);
-            cudaCopyH2DDev(id, buf.cudaDevPtr, buf.cpuPtr, nbytes);
+            match cellGet(buf.cpuPtr) {
+                Some(fp) -> {
+                    let nbytes = intToI64(buf.len) * intToI64(buf.elemBytes);
+                    cudaCopyH2DDev(id, buf.cudaDevPtr, fp, nbytes)
+                },
+                None -> (),
+            };
             cellSet(buf.hostDirty, false)
         } else ();
         cellSet(buf.devDirty, true)
@@ -235,8 +257,9 @@ pub def rawBufSyncToHost(buf: RawBuf): Void = match buf.dev {
     Metal(_) -> metalSync(),
     Cuda(id) -> if (cellGet(buf.devDirty)) {
         cudaSyncDev(id);
+        let fp = rawBufHostPtr(buf);
         let nbytes = intToI64(buf.len) * intToI64(buf.elemBytes);
-        cudaCopyD2HDev(id, buf.cpuPtr, buf.cudaDevPtr, nbytes);
+        cudaCopyD2HDev(id, fp, buf.cudaDevPtr, nbytes);
         cellSet(buf.devDirty, false)
     } else (),
     Cpu -> (),
@@ -245,7 +268,7 @@ pub def rawBufSyncToHost(buf: RawBuf): Void = match buf.dev {
 pub def rawBufZero(buf: RawBuf): Void = {
     rawBufSyncToHost(buf);
     let totalBytes = buf.len * buf.elemBytes;
-    withForeignPtr(buf.cpuPtr, (sp) -> {
+    withForeignPtr(rawBufHostPtr(buf), (sp) -> {
         let i = cellNew(0);
         while (cellGet(i) < totalBytes) {
             scopedPtrSetByte(sp, cellGet(i), 0);
@@ -260,29 +283,29 @@ pub def rawBufZero(buf: RawBuf): Void = {
 
 pub def rawBufGetF32(buf: RawBuf, idx: Int): Float = {
     rawBufSyncToHost(buf);
-    withForeignPtr(buf.cpuPtr, (sp) -> f32ToFloat(scopedPtrReadF32Le(sp, idx * 4)))
+    withForeignPtr(rawBufHostPtr(buf), (sp) -> f32ToFloat(scopedPtrReadF32Le(sp, idx * 4)))
 }
 
 pub def rawBufSetF32(buf: RawBuf, idx: Int, val: Float): Void = {
     rawBufSyncToHost(buf);
-    withForeignPtr(buf.cpuPtr, (sp) -> scopedPtrWriteF32Le(sp, idx * 4, floatToF32(val)));
+    withForeignPtr(rawBufHostPtr(buf), (sp) -> scopedPtrWriteF32Le(sp, idx * 4, floatToF32(val)));
     match buf.dev { Cuda(_) -> cellSet(buf.hostDirty, true), _ -> () }
 }
 
 pub def rawBufGetI32(buf: RawBuf, idx: Int): Int = {
     rawBufSyncToHost(buf);
-    withForeignPtr(buf.cpuPtr, (sp) -> scopedPtrReadI32Le(sp, idx * 4))
+    withForeignPtr(rawBufHostPtr(buf), (sp) -> scopedPtrReadI32Le(sp, idx * 4))
 }
 
 pub def rawBufSetI32(buf: RawBuf, idx: Int, val: Int): Void = {
     rawBufSyncToHost(buf);
-    withForeignPtr(buf.cpuPtr, (sp) -> scopedPtrWriteI32Le(sp, idx * 4, val));
+    withForeignPtr(rawBufHostPtr(buf), (sp) -> scopedPtrWriteI32Le(sp, idx * 4, val));
     match buf.dev { Cuda(_) -> cellSet(buf.hostDirty, true), _ -> () }
 }
 
 pub def rawBufGetU16(buf: RawBuf, idx: Int): Int = {
     rawBufSyncToHost(buf);
-    withForeignPtr(buf.cpuPtr, (sp) -> {
+    withForeignPtr(rawBufHostPtr(buf), (sp) -> {
         let lo = scopedPtrByteAt(sp, idx * 2) & 255;
         let hi = scopedPtrByteAt(sp, idx * 2 + 1) & 255;
         lo | (hi << 8)
@@ -291,7 +314,7 @@ pub def rawBufGetU16(buf: RawBuf, idx: Int): Int = {
 
 pub def rawBufSetU16(buf: RawBuf, idx: Int, bits16: Int): Void = {
     rawBufSyncToHost(buf);
-    withForeignPtr(buf.cpuPtr, (sp) -> {
+    withForeignPtr(rawBufHostPtr(buf), (sp) -> {
         scopedPtrSetByte(sp, idx * 2, bits16 & 255);
         scopedPtrSetByte(sp, idx * 2 + 1, (bits16 >>> 8) & 255)
     });
