@@ -74,6 +74,12 @@ data CudaCtx {
     libs: CudaLibs,
     scDevPtr: Cell Int64,
     scDevCap: Cell Int64,
+    scHostFp: Cell (Option ForeignPtr),
+    scHostCap: Cell Int64,
+    valsFp: Cell (Option ForeignPtr),
+    valsCap: Cell Int64,
+    ptrsFp: Cell (Option ForeignPtr),
+    ptrsCap: Cell Int64,
 }
 
 def gCudaLibs: Cell (Option CudaLibs) = cellNew(None)
@@ -217,6 +223,12 @@ def getCudaCtxFor(devId: Int): Option CudaCtx = {
                         libs: libs,
                         scDevPtr: cellNew(intToI64(0)),
                         scDevCap: cellNew(intToI64(0)),
+                        scHostFp: cellNew(None),
+                        scHostCap: cellNew(intToI64(0)),
+                        valsFp: cellNew(None),
+                        valsCap: cellNew(intToI64(0)),
+                        ptrsFp: cellNew(None),
+                        ptrsCap: cellNew(intToI64(0)),
                     };
                     strMapInsert(gCudaCtxMap, key, ctx);
                     Some(ctx)
@@ -375,6 +387,24 @@ def ensureScalarDevBuf(ctx: CudaCtx, needBytes: Int64): Int64 =
         ptr
     }
 
+def ensureHostScratch(slot: Cell (Option ForeignPtr), cap: Cell Int64, needBytes: Int64): ForeignPtr =
+    match cellGet(slot) {
+        Some(fp) -> if (cellGet(cap) >= needBytes) fp else {
+            let allocSz = if (needBytes > intToI64(512)) needBytes else intToI64(512);
+            let nfp = foreignPtrAlloc(allocSz);
+            cellSet(slot, Some(nfp));
+            cellSet(cap, allocSz);
+            nfp
+        },
+        None -> {
+            let allocSz = if (needBytes > intToI64(512)) needBytes else intToI64(512);
+            let nfp = foreignPtrAlloc(allocSz);
+            cellSet(slot, Some(nfp));
+            cellSet(cap, allocSz);
+            nfp
+        },
+    }
+
 pub def cudaDispatchDev(
     devId: Int,
     cuFn: Int64,
@@ -391,13 +421,16 @@ pub def cudaDispatchDev(
         if (cuFn == intToI64(0) || numBlocksX <= 0 || gridY <= 0 || blockSize <= 0) () else {
         let nBufs = vecLen(devBufs);
         let nSc = vecLen(scalarBits);
-        let scBytes = intToI64(safeBufCount(nSc) * 4);
-        let scDev = ensureScalarDevBuf(ctx, scBytes);
+        let inlineSc = nSc > 0 && nSc <= 64;
 
-        let scHost = foreignPtrAlloc(scBytes);
-        withForeignPtr(scHost, (scSp) -> {
-            if (nSc == 0) scopedPtrWriteI32Le(scSp, 0, 0)
-            else {
+        // Only allocate/upload device scalar buffer when nSc > 64;
+        // nSc == 0 skips H2D completely, and 1..64 scalars pass by value in cuLaunchKernel
+        // (zero cuMemcpyHtoD, zero default-stream stall, zero host-DMA race).
+        let scDev = if (nSc > 64) {
+            let scBytes = intToI64(nSc * 4);
+            let devPtr = ensureScalarDevBuf(ctx, scBytes);
+            let scHost = ensureHostScratch(ctx.scHostFp, ctx.scHostCap, scBytes);
+            withForeignPtr(scHost, (scSp) -> {
                 let si = cellNew(0);
                 while (cellGet(si) < nSc) {
                     let idx = cellGet(si);
@@ -406,17 +439,19 @@ pub def cudaDispatchDev(
                         None -> (),
                     };
                     cellSet(si, idx + 1)
-                }
-            };
-            let _ = cu_memcpy_h2d(ctx.libs.cuH2D, scDev, scSp, scBytes);
-            ()
-        });
+                };
+                let _ = cu_memcpy_h2d(ctx.libs.cuH2D, devPtr, scSp, scBytes);
+                ()
+            });
+            devPtr
+        } else intToI64(0);
 
         let nParams = nBufs + 4;
-        let valsBytes = intToI64((nBufs + 1) * 8 + 16);
+        let scValBytes = if (inlineSc) nSc * 4 else 8;
+        let valsBytes = intToI64(nBufs * 8 + scValBytes + 16);
         let ptrsBytes = intToI64(nParams * 8);
-        let valsFp = foreignPtrAlloc(valsBytes);
-        let ptrsFp = foreignPtrAlloc(ptrsBytes);
+        let valsFp = ensureHostScratch(ctx.valsFp, ctx.valsCap, valsBytes);
+        let ptrsFp = ensureHostScratch(ctx.ptrsFp, ctx.ptrsCap, ptrsBytes);
         let valsBase = cu_fp_raw_i64(valsFp);
 
         withForeignPtr(valsFp, (vSp) ->
@@ -434,10 +469,23 @@ pub def cudaDispatchDev(
                     cellSet(bi, idx + 1)
                 };
                 let scOff = intToI64(nBufs * 8);
-                scopedPtrWriteI64Le(vSp, scOff, scDev);
+                if (inlineSc) {
+                    let si = cellNew(0);
+                    let scOffI = i64ToInt(scOff);
+                    while (cellGet(si) < nSc) {
+                        let idx = cellGet(si);
+                        match vecGet(scalarBits, idx) {
+                            Some(bits) -> scopedPtrWriteI32Le(vSp, scOffI + idx * 4, bits),
+                            None -> (),
+                        };
+                        cellSet(si, idx + 1)
+                    }
+                } else {
+                    scopedPtrWriteI64Le(vSp, scOff, scDev)
+                };
                 scopedPtrWriteI64Le(pSp, scOff, valsBase + scOff);
 
-                let gxOff = scOff + intToI64(8);
+                let gxOff = scOff + intToI64(scValBytes);
                 let gyOff = gxOff + intToI64(4);
                 let bsOff = gyOff + intToI64(4);
                 scopedPtrWriteI32Le(vSp, i64ToInt(gxOff), gridX);

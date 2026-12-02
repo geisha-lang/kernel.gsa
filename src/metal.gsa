@@ -15,6 +15,7 @@ extern noalloc "gc_foreign_ptr_get" def c_fp_raw(fp: ForeignPtr): Ptr
 
 extern "objc_msgSend" def msg0(obj: Ptr, sel: Ptr): Ptr
 extern "objc_msgSend" def msg0_v(obj: Ptr, sel: Ptr): Void
+extern "objc_msgSend" def msg0_i64(obj: Ptr, sel: Ptr): Int64
 extern "objc_msgSend" def msg1_p(obj: Ptr, sel: Ptr, a: Ptr): Ptr
 extern "objc_msgSend" def msg1_p_opt(obj: Ptr, sel: Ptr, a: Ptr): Option Ptr
 extern "objc_msgSend" def msg1_v_p(obj: Ptr, sel: Ptr, a: Ptr): Void
@@ -31,9 +32,8 @@ data MetalCtx {
     queue: Ptr,
     objcReleaseFn: Option Ptr,
     pendingCmd: Cell (Option Ptr),
-    lastCommitted: Cell (Option Ptr),
-    keepAlive: Vec ForeignPtr,
-    committedKeepAlive: Vec ForeignPtr,
+    keepAlive: Cell (Vec ForeignPtr),
+    inFlightBatches: Cell (Vec (Ptr, Vec ForeignPtr)),
 }
 
 def gMetalCtx: Cell (Option MetalCtx) = cellNew(None)
@@ -60,9 +60,8 @@ def getMetalCtx(): Option MetalCtx =
                     queue: queue,
                     objcReleaseFn: relFn,
                     pendingCmd: cellNew(None),
-                    lastCommitted: cellNew(None),
-                    keepAlive: vecNew(),
-                    committedKeepAlive: vecNew(),
+                    keepAlive: cellNew(vecNew()),
+                    inFlightBatches: cellNew(vecNew()),
                 };
                 cellSet(gMetalCtx, Some(ctx));
                 c_pool_pop(pool);
@@ -98,40 +97,60 @@ pub def metalAdoptQueue(dev: Ptr, queue: Ptr): Void = {
         queue: queue,
         objcReleaseFn: relFn,
         pendingCmd: cellNew(None),
-        lastCommitted: cellNew(None),
-        keepAlive: vecNew(),
-        committedKeepAlive: vecNew(),
+        keepAlive: cellNew(vecNew()),
+        inFlightBatches: cellNew(vecNew()),
     };
     cellSet(gMetalInited, true);
     cellSet(gMetalCtx, Some(ctx))
 }
 
-// Commit any pending Metal command buffer without blocking CPU (enables strict FIFO ordering
-// across libraries sharing the same MTLCommandQueue).
-pub def metalFlush(): Void = match getMetalCtx() {
-    None -> (),
-    Some(ctx) -> match cellGet(ctx.pendingCmd) {
-        None -> (),
-        Some(cb) -> {
-            let pool = c_pool_push();
-            match cellGet(ctx.lastCommitted) {
-                Some(oldCb) -> msg0_v(oldCb, c_sel("release")),
+def reclaimCompletedBatches(ctx: MetalCtx): Void = {
+    let batches = cellGet(ctx.inFlightBatches);
+    let n = vecLen(batches);
+    if (n == 0) ()
+    else {
+        let selStatus = c_sel("status");
+        let selRelease = c_sel("release");
+        let remaining: Vec (Ptr, Vec ForeignPtr) = vecNew();
+        let i = cellNew(0);
+        let reclaimed = cellNew(false);
+        while (cellGet(i) < n) {
+            match vecGet(batches, cellGet(i)) {
+                Some((cb, owners)) -> {
+                    // MTLCommandBufferStatusCompleted == 4, MTLCommandBufferStatusError == 5
+                    if (msg0_i64(cb, selStatus) >= intToI64(4)) {
+                        msg0_v(cb, selRelease);
+                        cellSet(reclaimed, true)
+                    } else {
+                        vecPush(remaining, (cb, owners))
+                    }
+                },
                 None -> (),
             };
-            msg0_v(cb, c_sel("commit"));
-            cellSet(ctx.lastCommitted, Some(cb));
-            cellSet(ctx.pendingCmd, None);
-            let i = cellNew(0);
-            while (cellGet(i) < vecLen(ctx.keepAlive)) {
-                match vecGet(ctx.keepAlive, cellGet(i)) {
-                    Some(fp) -> vecPush(ctx.committedKeepAlive, fp),
-                    None -> (),
-                };
-                cellSet(i, cellGet(i) + 1)
-            };
-            vecClear(ctx.keepAlive);
-            c_pool_pop(pool)
-        },
+            cellSet(i, cellGet(i) + 1)
+        };
+        if (cellGet(reclaimed)) cellSet(ctx.inFlightBatches, remaining) else ()
+    }
+}
+
+// Commit any pending Metal command buffer without blocking CPU (enables strict FIFO ordering
+// across libraries sharing the same MTLCommandQueue), reclaiming completed batches' buffer owners.
+pub def metalFlush(): Void = match getMetalCtx() {
+    None -> (),
+    Some(ctx) -> {
+        let pool = c_pool_push();
+        reclaimCompletedBatches(ctx);
+        match cellGet(ctx.pendingCmd) {
+            None -> (),
+            Some(cb) -> {
+                msg0_v(cb, c_sel("commit"));
+                cellSet(ctx.pendingCmd, None);
+                let batchOwners = cellGet(ctx.keepAlive);
+                cellSet(ctx.keepAlive, vecNew());
+                vecPush(cellGet(ctx.inFlightBatches), (cb, batchOwners))
+            },
+        };
+        c_pool_pop(pool)
     },
 }
 
@@ -152,18 +171,33 @@ pub def metalSync(): Void = match getMetalCtx() {
     None -> (),
     Some(ctx) -> {
         metalFlush();
-        match cellGet(ctx.lastCommitted) {
-            None -> (),
-            Some(cb) -> {
-                let pool = c_pool_push();
-                msg0_v(cb, c_sel("waitUntilCompleted"));
-                msg0_v(cb, c_sel("release"));
-                cellSet(ctx.lastCommitted, None);
-                vecClear(ctx.committedKeepAlive);
-                c_pool_pop(pool)
-            },
-        }
+        let batches = cellGet(ctx.inFlightBatches);
+        let n = vecLen(batches);
+        if (n > 0) {
+            let pool = c_pool_push();
+            match vecGet(batches, n - 1) {
+                Some((lastCb, _)) -> msg0_v(lastCb, c_sel("waitUntilCompleted")),
+                None -> (),
+            };
+            let selRelease = c_sel("release");
+            let i = cellNew(0);
+            while (cellGet(i) < n) {
+                match vecGet(batches, cellGet(i)) {
+                    Some((cb, _)) -> msg0_v(cb, selRelease),
+                    None -> (),
+                };
+                cellSet(i, cellGet(i) + 1)
+            };
+            cellSet(ctx.inFlightBatches, vecNew());
+            c_pool_pop(pool)
+        } else ()
     },
+}
+
+// Number of currently in-flight committed Metal command batches (for diagnostics/tests).
+pub def metalInFlightBatchCount(): Int = match getMetalCtx() {
+    None -> 0,
+    Some(ctx) -> vecLen(cellGet(ctx.inFlightBatches)),
 }
 
 pub def metalAllocShared(nbytes: Int64): (ForeignPtr, Option ForeignPtr) = match getMetalCtx() {
@@ -183,7 +217,7 @@ pub def metalAllocShared(nbytes: Int64): (ForeignPtr, Option ForeignPtr) = match
 
 def unwrapGpuBuf(ctx: MetalCtx, gpuOpt: Option ForeignPtr): Option Ptr = match gpuOpt {
     Some(fp) -> {
-        vecPush(ctx.keepAlive, fp);
+        vecPush(cellGet(ctx.keepAlive), fp);
         Some(c_fp_raw(fp))
     },
     None -> None,
@@ -221,6 +255,22 @@ pub def metalCompileKernel(src: String, fnName: String): Option Ptr = match getM
         });
         c_pool_pop(pool);
         res
+    },
+}
+
+// Compile an MSL kernel and wrap the returned MTLComputePipelineState in a GC-managed ForeignPtr
+// so cache eviction never invalidates still-live `CompiledKernel` handles.
+pub def metalCompileKernelOwned(src: String, fnName: String): Option (Ptr, ForeignPtr) = match getMetalCtx() {
+    None -> None,
+    Some(ctx) -> match metalCompileKernel(src, fnName) {
+        None -> None,
+        Some(pso) -> {
+            let owner = match ctx.objcReleaseFn {
+                Some(rel) -> foreignPtrNew(pso, rel, intToI64(1)),
+                None -> foreignPtrBorrowed(pso),
+            };
+            Some((pso, owner))
+        },
     },
 }
 

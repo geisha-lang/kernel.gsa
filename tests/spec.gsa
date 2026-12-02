@@ -10,15 +10,15 @@ use std.generic
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, floatToStr, strContains}
-use std.vec.{Vec, vecNew, vecPush}
+use std.vec.{Vec, vecNew, vecPush, vecGet}
 use std.math.abs
 use kernel.device.{
     Device, Cpu, Metal, Cuda, RawBuf, rawBufNew, rawBufFromExternal, rawBufFromExternalCuda,
-    rawBufExport, rawBufExportCuda, rawBufSyncToDevice, rawBufHostPtr, rawBufHasHostMirror,
+    rawBufExport, rawBufExportCuda, rawBufSyncToDevice, rawBufSyncToDeviceMode, rawBufHostPtr, rawBufHasHostMirror,
     rawBufGetF32, rawBufSetF32, fpRawI64,
     floatToF16Bits, f16BitsToFloat, safeBufCount, calcNumBlocks, isMetal, isCuda
 }
-use kernel.metal.metalAvailable
+use kernel.metal.{metalAvailable, metalFlush, metalInFlightBatchCount}
 use kernel.cuda.cudaAvailable
 use kernel.ir.{LaunchBlocks}
 use kernel.edsl.{
@@ -51,7 +51,7 @@ use kernel.sparse.{
 use kernel.gui.{Canvas, canvasNew, useCanvas, packRgb, canvasSetPx, canvasDrawDisk, canvasSavePpm}
 use kernel.run.{
     compileElements, compileWithGrad, tryCompileWithGrad, launchElements, launchTiled, launchTiled2D, dispatch, sync, traceToCudaSource,
-    totalCompileCount, totalCacheHits, totalTraceCount
+    clearGpuKernelCaches, totalCompileCount, totalCacheHits, totalTraceCount
 }
 
 def gFailed: Cell Int = cellNew(0)
@@ -517,11 +517,19 @@ def testCudaCodegen(): Void = {
         atomicAdd1F(h, i32(0), sharedReadF(sh, lid))
     });
     let ok = strContains(src, "extern \"C\" __global__ void k_main")
+          && strContains(src, "struct GsSc { unsigned int a[")
+          && strContains(src, "GsSc gs_sc")
           && strContains(src, "__shared__ float sh0[64];")
           && strContains(src, "__syncthreads();")
           && strContains(src, "atomicAdd(&b0[")
           && strContains(src, "__uint_as_float(sc[");
-    check("M2 CUDA C codegen (global, __shared__, __syncthreads, atomicAdd, lossless sc)", ok)
+    let noScSrc = traceToCudaSource("cuda_no_sc", LaunchBlocks(64), () -> {
+        let h = useFieldF(dummy);
+        let idx = threadId();
+        write1F(h, idx, read1F(h, idx))
+    });
+    let okNoSc = !strContains(noScSrc, "struct GsSc") && strContains(noScSrc, "const unsigned int* sc");
+    check("M2 CUDA C codegen (global, inline GsSc, __shared__, __syncthreads, atomicAdd, lossless sc)", ok && okNoSc)
 }
 
 def testZeroCopyExternalBridge(dev: Device, tag: String): Void = {
@@ -577,7 +585,39 @@ def testCudaExternalLazyHostMirror(): Void = {
           && ext1.cudaDevPtr == expectedPtr && exportedPtr == expectedPtr
           && cellGet(allLazy)
           && !beforeHost && afterHost && fpRawI64(fp1) == fpRawI64(fp2);
-    check("CUDA external RawBuf lazy host mirror (zero eager alloc, cached on demand)", ok)
+    check("CUDA external RawBuf lazy host mirror (zero eager alloc, cached on demand)", ok);
+
+    // Read-only sync mode must NOT mark devDirty, while write mode marks devDirty.
+    let roBuf = rawBufFromExternalCuda(0, 8, 4, fakeDevFp);
+    cellSet(roBuf.devDirty, false);
+    rawBufSyncToDeviceMode(roBuf, false);
+    let cleanAfterRo = !cellGet(roBuf.devDirty);
+    rawBufSyncToDeviceMode(roBuf, true);
+    let dirtyAfterRw = cellGet(roBuf.devDirty);
+
+    // IR write-set analysis marks only written slots as true.
+    let srcF = field1DF(Cpu, 8);
+    let dstF = field1DF(Cpu, 8);
+    let ck = compileElements(Cpu, "rw_check", 8, () -> {
+        let hs = useFieldF(srcF);
+        let hd = useFieldF(dstF);
+        let idx = threadId();
+        write1F(hd, idx, read1F(hs, idx) + 1.0)
+    });
+    let w0 = match vecGet(ck.writtenBufs, 0) { Some(b) -> b, None -> true };
+    let w1 = match vecGet(ck.writtenBufs, 1) { Some(b) -> b, None -> false };
+    let emptyGrads: Vec RawBuf = vecNew();
+    let badGradRejected = match tryCompileWithGrad(Cpu, "bad_grad_len", 8, emptyGrads, () -> {
+        let hs = useFieldF(srcF);
+        let hd = useFieldF(dstF);
+        let idx = threadId();
+        write1F(hd, idx, read1F(hs, idx))
+    }) {
+        Err(_) -> true,
+        Ok(_) -> false,
+    };
+    check("IR write-set analysis, read-only CUDA sync & gradBufs length guard",
+          cleanAfterRo && dirtyAfterRw && !w0 && w1 && badGradRejected)
 }
 
 def testCudaExternalLazyEndToEnd(dev: Device): Void = {
@@ -1350,7 +1390,23 @@ def main(): Void = {
         testDlPrimitives(gpu, "Metal");
         testErgonomicEdsl(gpu, "Metal");
         testTileMmaAndSoftmax(gpu, "Metal");
-        testAstraRegressions(gpu, "Metal")
+        testAstraRegressions(gpu, "Metal");
+        // Verify Metal cache eviction keeps existing CompiledKernel alive & metalFlush reclaims batches.
+        let mIn = field1DF(gpu, 16);
+        let mOut = field1DF(gpu, 16);
+        fieldSet1F(mIn, 3, 5.0);
+        let savedK = compileElements(gpu, "metal_cache_survive", 16, () -> {
+            let hi = useFieldF(mIn);
+            let ho = useFieldF(mOut);
+            let idx = threadId();
+            write1F(ho, idx, read1F(hi, idx) * 2.0)
+        });
+        clearGpuKernelCaches();
+        dispatch(savedK);
+        metalFlush();
+        sync(gpu);
+        check("Metal cache clear preserves live CompiledKernel & reclaims in-flight batches",
+              approxEq(fieldGet1F(mOut, 3), 10.0, 1.0e-5) && metalInFlightBatchCount() == 0)
     } else {
         printLn("[Metal not available on this host, skipping GPU checks]")
     };
