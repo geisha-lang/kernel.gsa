@@ -564,7 +564,9 @@ def testCudaExternalLazyHostMirror(): Void = {
     };
 
     // On-demand host mirror allocation caches the allocated ForeignPtr.
+    // Clear devDirty first so this host-only test never issues a D2H on a fake pointer on CUDA hosts.
     let small = rawBufFromExternalCuda(0, 8, 4, fakeDevFp);
+    cellSet(small.devDirty, false);
     let beforeHost = rawBufHasHostMirror(small);
     let fp1 = rawBufHostPtr(small);
     let afterHost = rawBufHasHostMirror(small);
@@ -581,6 +583,7 @@ def testCudaExternalLazyHostMirror(): Void = {
 def testCudaExternalLazyEndToEnd(dev: Device): Void = {
     let extBuf = rawBufNew(dev, 32);
     rawBufSetF32(extBuf, 5, 3.0);
+    rawBufSetF32(extBuf, 6, 2.0);
     rawBufSyncToDevice(extBuf);
     match extBuf.gpuOwner {
         Some(devOwner) -> {
@@ -593,12 +596,23 @@ def testCudaExternalLazyEndToEnd(dev: Device): Void = {
             });
             sync(dev);
             let lazyAfterLaunch = !rawBufHasHostMirror(view.buf);
-            let got = fieldGet1F(view, 5);
-            let allocAfterRead = rawBufHasHostMirror(view.buf);
-            check("CUDA external zero-copy lazy D2H readback",
-                  lazyBefore && lazyAfterLaunch && allocAfterRead && approxEq(got, 13.0, 1.0e-5))
+            // Partial host write must lazily D2H first (preserving idx 5 = 13.0) and mark hostDirty.
+            fieldSet1F(view, 6, 7.0);
+            let allocAfterWrite = rawBufHasHostMirror(view.buf);
+            let preserved5 = fieldGet1F(view, 5);
+            // Next kernel launch must H2D the host write (idx 6 = 7.0 -> 29.0).
+            launchElements(dev, "ext_cuda_lazy_scale", 32, () -> {
+                let hv = useFieldF(view);
+                let idx = threadId();
+                write1F(hv, idx, read1F(hv, idx) * 4.0 + 1.0)
+            });
+            sync(dev);
+            let got6 = fieldGet1F(view, 6);
+            check("CUDA external zero-copy lazy D2H/H2D roundtrip",
+                  lazyBefore && lazyAfterLaunch && allocAfterWrite
+                  && approxEq(preserved5, 13.0, 1.0e-5) && approxEq(got6, 29.0, 1.0e-5))
         },
-        None -> check("CUDA external zero-copy lazy D2H readback (missing gpuOwner)", false),
+        None -> check("CUDA external zero-copy lazy D2H/H2D roundtrip (missing gpuOwner)", false),
     }
 }
 

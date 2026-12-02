@@ -124,7 +124,12 @@ def compileHandlesForDevice(dev: Device, ir: KernelIR): (Option Ptr, Int64) = ma
     Cpu -> (cpuCompileKernel(ir), intToI64(0)),
 }
 
-verified def packCompiled(
+def failDeviceMismatch(slot: Int): Void = {
+    printLn("[kernel.run] FATAL: captured buffer at slot " + intToStr(slot) + " does not match kernel target device or lacks backing storage");
+    sys.proc.exit(1)
+}
+
+def packCompiled(
     dev: Device,
     handle: Option Ptr,
     cudaFn: Int64,
@@ -141,18 +146,22 @@ verified def packCompiled(
     let n = vecLen(bufs);
     let i = cellNew(0);
     while (cellGet(i) < n) {
-        match vecGet(bufs, cellGet(i)) {
+        let idx = cellGet(i);
+        match vecGet(bufs, idx) {
             Some(rb) -> {
-                vecPush(gpuBufs, rb.gpuOwner);
-                match cellGet(rb.cpuPtr) {
-                    Some(fp) -> vecPush(cpuBufs, fp),
-                    None -> (),
-                };
-                vecPush(cudaBufs, rb.cudaDevPtr)
+                if (rb.dev != dev) failDeviceMismatch(idx) else ();
+                match dev {
+                    Metal(_) -> vecPush(gpuBufs, rb.gpuOwner),
+                    Cuda(_) -> vecPush(cudaBufs, rb.cudaDevPtr),
+                    Cpu -> match cellGet(rb.cpuPtr) {
+                        Some(fp) -> vecPush(cpuBufs, fp),
+                        None -> failDeviceMismatch(idx),
+                    },
+                }
             },
             None -> (),
         };
-        cellSet(i, cellGet(i) + 1)
+        cellSet(i, idx + 1)
     };
     CompiledKernel {
         dev: dev,
