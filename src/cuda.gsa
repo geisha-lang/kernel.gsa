@@ -15,35 +15,72 @@ extern noalloc "gc_foreign_ptr_get" def cu_fp_raw_i64(fp: ForeignPtr): Int64
 extern noalloc "memmove" def c_u64_to_ptr(dst: Int64, src: ScopedPtr, n: Int64): Ptr
 
 // CUDA Driver API (all opaque handles passed as 64-bit Int64 / Ptr per LP64 C ABI)
-extern ptr def cu_init(fp: Ptr, flags: Int): Int
-extern ptr def cu_dev_get(fp: Ptr, outDev: ScopedPtr, ordinal: Int): Int
-extern ptr def cu_primary_ctx_retain(fp: Ptr, outCtx: ScopedPtr, dev: Int): Int
-extern ptr def cu_ctx_set_current(fp: Ptr, ctx: Int64): Int
-extern ptr def cu_ctx_create(fp: Ptr, outCtx: ScopedPtr, flags: Int, dev: Int): Int
-extern ptr def cu_ctx_sync(fp: Ptr): Int
-extern ptr def cu_mem_alloc(fp: Ptr, outDevPtr: ScopedPtr, nbytes: Int64): Int
-extern ptr def cu_mem_free(fp: Ptr, devPtr: Int64): Int
-extern ptr def cu_memcpy_h2d(fp: Ptr, dstDev: Int64, srcHost: ScopedPtr, nbytes: Int64): Int
-extern ptr def cu_memcpy_d2h(fp: Ptr, dstHost: ScopedPtr, srcDev: Int64, nbytes: Int64): Int
-extern ptr def cu_mod_load_data(fp: Ptr, outMod: ScopedPtr, ptx: ScopedPtr): Int
-extern ptr def cu_mod_unload(fp: Ptr, modH: Int64): Int
-extern ptr def cu_mod_get_fn(fp: Ptr, outFn: ScopedPtr, modH: Int64, name: String): Int
-extern ptr noalloc def cu_launch_kernel(
+extern ptr def cu_raw_init(fp: Ptr, flags: Int32): Int32
+extern ptr def cu_raw_dev_get(fp: Ptr, outDev: ScopedPtr, ordinal: Int32): Int32
+extern ptr def cu_raw_primary_ctx_retain(fp: Ptr, outCtx: ScopedPtr, dev: Int32): Int32
+extern ptr def cu_raw_ctx_set_current(fp: Ptr, ctx: Int64): Int32
+extern ptr def cu_raw_ctx_create(fp: Ptr, outCtx: ScopedPtr, flags: Int32, dev: Int32): Int32
+extern ptr def cu_raw_ctx_sync(fp: Ptr): Int32
+extern ptr def cu_raw_mem_alloc(fp: Ptr, outDevPtr: ScopedPtr, nbytes: Int64): Int32
+extern ptr def cu_raw_mem_free(fp: Ptr, devPtr: Int64): Int32
+extern ptr def cu_raw_memcpy_h2d(fp: Ptr, dstDev: Int64, srcHost: ScopedPtr, nbytes: Int64): Int32
+extern ptr def cu_raw_memcpy_d2h(fp: Ptr, dstHost: ScopedPtr, srcDev: Int64, nbytes: Int64): Int32
+extern ptr def cu_raw_mod_load_data(fp: Ptr, outMod: ScopedPtr, ptx: ScopedPtr): Int32
+extern ptr def cu_raw_mod_unload(fp: Ptr, modH: Int64): Int32
+extern ptr def cu_raw_mod_get_fn(fp: Ptr, outFn: ScopedPtr, modH: Int64, name: String): Int32
+extern ptr noalloc def cu_raw_launch_kernel(
+    fp: Ptr, cuFn: Int64,
+    gx: Int32, gy: Int32, gz: Int32,
+    bx: Int32, by: Int32, bz: Int32,
+    sharedBytes: Int32, stream: Option Ptr,
+    kernelParams: ScopedPtr, extra: Option Ptr
+): Int32
+
+// NVRTC Runtime Compilation API
+extern ptr def nvrtc_raw_create(fp: Ptr, outProg: ScopedPtr, src: String, name: String, nHdr: Int32, hdrs: Option Ptr, incNames: Option Ptr): Int32
+extern ptr def nvrtc_raw_compile(fp: Ptr, prog: Int64, nOpts: Int32, opts: Option Ptr): Int32
+extern ptr def nvrtc_raw_log_size(fp: Ptr, prog: Int64, outSz: ScopedPtr): Int32
+extern ptr def nvrtc_raw_get_log(fp: Ptr, prog: Int64, dst: ScopedPtr): Int32
+extern ptr def nvrtc_raw_ptx_size(fp: Ptr, prog: Int64, outSz: ScopedPtr): Int32
+extern ptr def nvrtc_raw_get_ptx(fp: Ptr, prog: Int64, dst: ScopedPtr): Int32
+extern ptr def nvrtc_raw_destroy(fp: Ptr, progPtr: ScopedPtr): Int32
+
+def cu_init(fp: Ptr, flags: Int): Int = i32ToInt(cu_raw_init(fp, intToI32(flags)))
+def cu_dev_get(fp: Ptr, outDev: ScopedPtr, ordinal: Int): Int = i32ToInt(cu_raw_dev_get(fp, outDev, intToI32(ordinal)))
+def cu_primary_ctx_retain(fp: Ptr, outCtx: ScopedPtr, dev: Int): Int = i32ToInt(cu_raw_primary_ctx_retain(fp, outCtx, intToI32(dev)))
+def cu_ctx_set_current(fp: Ptr, ctx: Int64): Int = i32ToInt(cu_raw_ctx_set_current(fp, ctx))
+def cu_ctx_create(fp: Ptr, outCtx: ScopedPtr, flags: Int, dev: Int): Int = i32ToInt(cu_raw_ctx_create(fp, outCtx, intToI32(flags), intToI32(dev)))
+def cu_ctx_sync(fp: Ptr): Int = i32ToInt(cu_raw_ctx_sync(fp))
+def cu_mem_alloc(fp: Ptr, outDevPtr: ScopedPtr, nbytes: Int64): Int = i32ToInt(cu_raw_mem_alloc(fp, outDevPtr, nbytes))
+def cu_mem_free(fp: Ptr, devPtr: Int64): Int = i32ToInt(cu_raw_mem_free(fp, devPtr))
+def cu_memcpy_h2d(fp: Ptr, dstDev: Int64, srcHost: ScopedPtr, nbytes: Int64): Int = i32ToInt(cu_raw_memcpy_h2d(fp, dstDev, srcHost, nbytes))
+def cu_memcpy_d2h(fp: Ptr, dstHost: ScopedPtr, srcDev: Int64, nbytes: Int64): Int = i32ToInt(cu_raw_memcpy_d2h(fp, dstHost, srcDev, nbytes))
+def cu_mod_load_data(fp: Ptr, outMod: ScopedPtr, ptx: ScopedPtr): Int = i32ToInt(cu_raw_mod_load_data(fp, outMod, ptx))
+def cu_mod_unload(fp: Ptr, modH: Int64): Int = i32ToInt(cu_raw_mod_unload(fp, modH))
+def cu_mod_get_fn(fp: Ptr, outFn: ScopedPtr, modH: Int64, name: String): Int = i32ToInt(cu_raw_mod_get_fn(fp, outFn, modH, name))
+def cu_launch_kernel(
     fp: Ptr, cuFn: Int64,
     gx: Int, gy: Int, gz: Int,
     bx: Int, by: Int, bz: Int,
     sharedBytes: Int, stream: Option Ptr,
     kernelParams: ScopedPtr, extra: Option Ptr
-): Int
+): Int = i32ToInt(cu_raw_launch_kernel(
+    fp, cuFn,
+    intToI32(gx), intToI32(gy), intToI32(gz),
+    intToI32(bx), intToI32(by), intToI32(bz),
+    intToI32(sharedBytes), stream,
+    kernelParams, extra
+))
 
-// NVRTC Runtime Compilation API
-extern ptr def nvrtc_create(fp: Ptr, outProg: ScopedPtr, src: String, name: String, nHdr: Int, hdrs: Option Ptr, incNames: Option Ptr): Int
-extern ptr def nvrtc_compile(fp: Ptr, prog: Int64, nOpts: Int, opts: Option Ptr): Int
-extern ptr def nvrtc_log_size(fp: Ptr, prog: Int64, outSz: ScopedPtr): Int
-extern ptr def nvrtc_get_log(fp: Ptr, prog: Int64, dst: ScopedPtr): Int
-extern ptr def nvrtc_ptx_size(fp: Ptr, prog: Int64, outSz: ScopedPtr): Int
-extern ptr def nvrtc_get_ptx(fp: Ptr, prog: Int64, dst: ScopedPtr): Int
-extern ptr def nvrtc_destroy(fp: Ptr, progPtr: ScopedPtr): Int
+def nvrtc_create(fp: Ptr, outProg: ScopedPtr, src: String, name: String, nHdr: Int, hdrs: Option Ptr, incNames: Option Ptr): Int =
+    i32ToInt(nvrtc_raw_create(fp, outProg, src, name, intToI32(nHdr), hdrs, incNames))
+def nvrtc_compile(fp: Ptr, prog: Int64, nOpts: Int, opts: Option Ptr): Int =
+    i32ToInt(nvrtc_raw_compile(fp, prog, intToI32(nOpts), opts))
+def nvrtc_log_size(fp: Ptr, prog: Int64, outSz: ScopedPtr): Int = i32ToInt(nvrtc_raw_log_size(fp, prog, outSz))
+def nvrtc_get_log(fp: Ptr, prog: Int64, dst: ScopedPtr): Int = i32ToInt(nvrtc_raw_get_log(fp, prog, dst))
+def nvrtc_ptx_size(fp: Ptr, prog: Int64, outSz: ScopedPtr): Int = i32ToInt(nvrtc_raw_ptx_size(fp, prog, outSz))
+def nvrtc_get_ptx(fp: Ptr, prog: Int64, dst: ScopedPtr): Int = i32ToInt(nvrtc_raw_get_ptx(fp, prog, dst))
+def nvrtc_destroy(fp: Ptr, progPtr: ScopedPtr): Int = i32ToInt(nvrtc_raw_destroy(fp, progPtr))
 
 data CudaLibs {
     cuDevGet: Ptr,

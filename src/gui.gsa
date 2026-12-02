@@ -16,7 +16,8 @@ use kernel.field.{FieldI, HandleI, field1DI, fieldZeroI, useFieldI, write1I}
 
 extern "fopen" def c_fopen(path: String, mode: String): Option Ptr
 extern "fwrite" def c_fwrite(buf: ScopedPtr, size: Int64, count: Int64, fp: Ptr): Int64
-extern "fclose" def c_fclose(fp: Ptr): Int
+extern "fclose" def c_raw_fclose(fp: Ptr): Int32
+def c_fclose(fp: Ptr): Int = i32ToInt(c_raw_fclose(fp))
 
 // ============================================================================
 // GPU/CPU RGBA8888 Canvas
@@ -141,31 +142,51 @@ extern "objc_autoreleasePoolPush" def g_pool_push(): Ptr
 extern "objc_autoreleasePoolPop" def g_pool_pop(pool: Ptr): Void
 extern "objc_msgSend" def g_msg0(obj: Ptr, sel: Ptr): Ptr
 extern "objc_msgSend" def g_msg0_v(obj: Ptr, sel: Ptr): Void
-extern "objc_msgSend" def g_msg0_i(obj: Ptr, sel: Ptr): Int
+extern "objc_msgSend" def g_raw_msg0_i(obj: Ptr, sel: Ptr): Int32
 extern "objc_msgSend" def g_msg1_p(obj: Ptr, sel: Ptr, a: Ptr): Ptr
 extern "objc_msgSend" def g_msg1_v_p(obj: Ptr, sel: Ptr, a: Ptr): Void
 extern "objc_msgSend" def g_msg1_v_o(obj: Ptr, sel: Ptr, a: Option Ptr): Void
-extern "objc_msgSend" def g_msg1_v_i(obj: Ptr, sel: Ptr, a: Int): Void
+extern "objc_msgSend" def g_raw_msg1_v_i(obj: Ptr, sel: Ptr, a: Int32): Void
 extern "objc_msgSend" def g_msg1_str(obj: Ptr, sel: Ptr, s: String): Ptr
-extern "objc_msgSend" def g_msg4_init_win(
+extern "objc_msgSend" def g_raw_msg4_init_win(
     obj: Ptr, sel: Ptr,
     x: Float, y: Float, w: Float, h: Float,
-    styleMask: Int64, backing: Int64, deferFlag: Int
+    styleMask: Int64, backing: Int64, deferFlag: Int32
 ): Ptr
-extern "objc_msgSend" def g_msg4_next_event(
-    obj: Ptr, sel: Ptr, mask: Int64, untilDate: Option Ptr, mode: Ptr, dequeue: Int
+extern "objc_msgSend" def g_raw_msg4_next_event(
+    obj: Ptr, sel: Ptr, mask: Int64, untilDate: Option Ptr, mode: Ptr, dequeue: Int32
 ): Option Ptr
 
 extern "CGColorSpaceCreateDeviceRGB" def c_cg_rgb(): Ptr
 extern "CGColorSpaceRelease" def c_cg_cs_release(cs: Ptr): Void
 extern "CGDataProviderCreateWithData" def c_cg_provider(info: Option Ptr, buf: ScopedPtr, size: Int64, releaseCb: Option Ptr): Ptr
 extern "CGDataProviderRelease" def c_cg_provider_release(p: Ptr): Void
-extern "CGImageCreate" def c_cg_image_create(
+extern "CGImageCreate" def c_raw_cg_image_create(
+    w: Int64, h: Int64, bpc: Int64, bpp: Int64, bpr: Int64,
+    cs: Ptr, bitmapInfo: Int32, provider: Ptr,
+    decode: Option Ptr, shouldInterp: Int32, intent: Int32
+): Ptr
+extern "CGImageRelease" def c_cg_image_release(img: Ptr): Void
+
+def g_msg0_i(obj: Ptr, sel: Ptr): Int = i32ToInt(g_raw_msg0_i(obj, sel))
+def g_msg1_v_i(obj: Ptr, sel: Ptr, a: Int): Void = g_raw_msg1_v_i(obj, sel, intToI32(a))
+def g_msg4_init_win(
+    obj: Ptr, sel: Ptr,
+    x: Float, y: Float, w: Float, h: Float,
+    styleMask: Int64, backing: Int64, deferFlag: Int
+): Ptr = g_raw_msg4_init_win(obj, sel, x, y, w, h, styleMask, backing, intToI32(deferFlag))
+def g_msg4_next_event(
+    obj: Ptr, sel: Ptr, mask: Int64, untilDate: Option Ptr, mode: Ptr, dequeue: Int
+): Option Ptr = g_raw_msg4_next_event(obj, sel, mask, untilDate, mode, intToI32(dequeue))
+def c_cg_image_create(
     w: Int64, h: Int64, bpc: Int64, bpp: Int64, bpr: Int64,
     cs: Ptr, bitmapInfo: Int, provider: Ptr,
     decode: Option Ptr, shouldInterp: Int, intent: Int
-): Ptr
-extern "CGImageRelease" def c_cg_image_release(img: Ptr): Void
+): Ptr = c_raw_cg_image_create(
+    w, h, bpc, bpp, bpr,
+    cs, intToI32(bitmapInfo), provider,
+    decode, intToI32(shouldInterp), intToI32(intent)
+)
 
 pub data GuiWindow {
     app: Ptr,
