@@ -465,6 +465,12 @@ pub verified def emitCudaKernel(ir: KernelIR): String = {
     bufPushStr(sb, "static __device__ inline unsigned short gs_f32_to_f16(float f) { unsigned int u = __float_as_uint(f); unsigned int s = (u >> 16) & 0x8000u; unsigned int exp = (u >> 23) & 0xFFu; unsigned int m = u & 0x7FFFFFu; if (exp == 255u) return (unsigned short)(s | 0x7C00u | (m ? ((m >> 13) | 1u) : 0u)); int e = (int)exp - 127 + 15; if (e >= 31) return (unsigned short)(s | 0x7C00u); if (e <= 0) { if (e < -10) return (unsigned short)s; unsigned int mm = m | 0x800000u; int sh = 14 - e; unsigned int hb = 1u << (sh - 1); unsigned int rem = mm & ((1u << sh) - 1u); unsigned int r = mm >> sh; if (rem > hb || (rem == hb && (r & 1u))) r += 1u; return (unsigned short)(s | r); } unsigned int rem = m & 0x1FFFu; unsigned int r = m >> 13; if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) r += 1u; return (unsigned short)(s | (((unsigned int)e << 10) + r)); }\n");
     bufPushStr(sb, "static __device__ inline float gs_warp_sum(float v) { unsigned int mask = __activemask(); for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(mask, v, o); return __shfl_sync(mask, v, 0); }\n");
     bufPushStr(sb, "static __device__ inline float gs_warp_max(float v) { unsigned int mask = __activemask(); for (int o = 16; o > 0; o >>= 1) { float x = __shfl_down_sync(mask, v, o); if (x > v) v = x; } return __shfl_sync(mask, v, 0); }\n\n");
+    let inlineSc = ir.numScalars > 0 && ir.numScalars <= 64;
+    if (inlineSc) {
+        bufPushStr(sb, "struct GsSc { unsigned int a[");
+        bufPushStr(sb, intToStr(ir.numScalars));
+        bufPushStr(sb, "]; };\n")
+    } else ();
     bufPushStr(sb, "extern \"C\" __global__ void k_main(\n");
     let nb = vecLen(ir.bufTys);
     let i = cellNew(0);
@@ -478,10 +484,12 @@ pub verified def emitCudaKernel(ir: KernelIR): String = {
         bufPushStr(sb, "* b"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, ",\n");
         cellSet(i, idx + 1)
     };
-    bufPushStr(sb, "  const unsigned int* sc,\n");
+    if (inlineSc) bufPushStr(sb, "  GsSc gs_sc,\n")
+    else bufPushStr(sb, "  const unsigned int* sc,\n");
     bufPushStr(sb, "  int grid_x,\n");
     bufPushStr(sb, "  int grid_y,\n");
     bufPushStr(sb, "  int block_size) {\n");
+    if (inlineSc) bufPushStr(sb, "  const unsigned int* sc = gs_sc.a;\n") else ();
     bufPushStr(sb, "  int gs_bid = (int)blockIdx.x;\n");
     bufPushStr(sb, "  int gs_bidy = (int)blockIdx.y;\n");
     bufPushStr(sb, "  int gs_lid = (int)threadIdx.x;\n");

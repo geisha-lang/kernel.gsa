@@ -179,18 +179,17 @@ pub def rawBufNewBytes(dev: Device, len: Int, elemBytes: Int): RawBuf = {
         },
         Cpu -> (foreignPtrAlloc(nbytes), None, intToI64(0)),
     };
-    let buf = RawBuf {
+    let initHostDirty = match dev { Cuda(_) -> true, _ -> false };
+    RawBuf {
         dev: dev,
         len: n,
         elemBytes: elemBytes,
         cpuPtr: cellNew(Some(cpuFp)),
         gpuOwner: gpuOpt,
         cudaDevPtr: cuPtr,
-        hostDirty: cellNew(false),
+        hostDirty: cellNew(initHostDirty),
         devDirty: cellNew(false),
-    };
-    rawBufZero(buf);
-    buf
+    }
 }
 
 pub def rawBufNew(dev: Device, len: Int): RawBuf =
@@ -242,7 +241,8 @@ pub def rawBufExportCuda(buf: RawBuf): Int64 = {
 }
 
 // Ensure device buffer reflects any pending host writes before CUDA kernel launch.
-pub def rawBufSyncToDevice(buf: RawBuf): Void = match buf.dev {
+// `markDevDirty` should be `true` only when the launched kernel may write to this buffer.
+pub def rawBufSyncToDeviceMode(buf: RawBuf, markDevDirty: Bool): Void = match buf.dev {
     Cuda(id) -> {
         if (cellGet(buf.hostDirty)) {
             match cellGet(buf.cpuPtr) {
@@ -254,10 +254,15 @@ pub def rawBufSyncToDevice(buf: RawBuf): Void = match buf.dev {
             };
             cellSet(buf.hostDirty, false)
         } else ();
-        cellSet(buf.devDirty, true)
+        if (markDevDirty) cellSet(buf.devDirty, true) else ()
     },
     _ -> (),
 }
+
+// Ensure device buffer reflects any pending host writes before CUDA kernel launch
+// (conservatively marks the device buffer dirty).
+pub def rawBufSyncToDevice(buf: RawBuf): Void =
+    rawBufSyncToDeviceMode(buf, true)
 
 // Ensure host buffer reflects any pending GPU writes before CPU reads/writes.
 pub def rawBufSyncToHost(buf: RawBuf): Void = match buf.dev {

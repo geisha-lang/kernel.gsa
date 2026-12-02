@@ -8,7 +8,7 @@
 
 use std.generic
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet}
+use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet, vecSet}
 use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
 use std.str.intToStr
 use std.sha256.sha256Hex
@@ -593,4 +593,43 @@ pub verified def builderFinish(b: KBuilder): KernelIR = {
         body: body,
         signature: sig,
     }
+}
+
+def markWrittenStmts(written: Vec Bool, stmts: Vec Stmt): Void = {
+    let n = vecLen(stmts);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        match vecGet(stmts, cellGet(i)) {
+            Some(st) -> match st {
+                SStoreBuf(slot, _, _, _) -> vecSet(written, slot, true),
+                SAtomic(_, slot, _, _, _) -> vecSet(written, slot, true),
+                STileStore(_, slot, _, _, _, _, _, _) -> vecSet(written, slot, true),
+                SIf(_, thenB, elseB) -> {
+                    markWrittenStmts(written, thenB);
+                    markWrittenStmts(written, elseB)
+                },
+                SFor(_, _, _, _, bodyB) -> markWrittenStmts(written, bodyB),
+                SWhile(condB, _, bodyB) -> {
+                    markWrittenStmts(written, condB);
+                    markWrittenStmts(written, bodyB)
+                },
+                _ -> (),
+            },
+            None -> (),
+        };
+        cellSet(i, cellGet(i) + 1)
+    }
+}
+
+// Compute which buffer slots are written (via store, atomic, or tile store) by `ir`.
+pub def irWrittenBufSlots(ir: KernelIR): Vec Bool = {
+    let nb = vecLen(ir.bufTys);
+    let written: Vec Bool = vecNew();
+    let i = cellNew(0);
+    while (cellGet(i) < nb) {
+        vecPush(written, false);
+        cellSet(i, cellGet(i) + 1)
+    };
+    markWrittenStmts(written, ir.body);
+    written
 }
