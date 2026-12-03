@@ -1,7 +1,7 @@
 name = "kernel"
 version = "0.1.0"
 src_dir = "src"
-tests = ["tests/spec.gsa"]
+tests = ["tests/spec.sdr"]
 
 [target.native]
 c_flags = ["-O2"]

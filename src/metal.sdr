@@ -1,4 +1,4 @@
-// Pure-Geisha Apple Metal compute runtime (`kernel.metal`).
+// Pure-Sidra Apple Metal compute runtime (`kernel.metal`).
 // ZERO lines of C/ObjC on macOS: talks directly to Metal via ARM64 `objc_msgSend`.
 
 use std.option.{Option, Some, None}
@@ -75,7 +75,7 @@ pub def metalAvailable(): Bool = match getMetalCtx() {
     None -> false,
 }
 
-// Expose raw MTLDevice / MTLCommandQueue handles so sibling libraries (e.g. tensor.gsa)
+// Expose raw MTLDevice / MTLCommandQueue handles so sibling libraries (e.g. tensor.sdr)
 // can share a single FIFO Metal command queue without CPU sync stalls.
 pub def metalRawDevice(): Option Ptr = match getMetalCtx() {
     Some(ctx) -> Some(ctx.device),

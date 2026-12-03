@@ -4,7 +4,7 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.vec.{Vec, vecNew, vecPush, vecClear, vecLen, vecGet, vecSet}
-use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
+use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.str.intToStr
 use kernel.device.{Device, Cpu, Metal, Cuda, RawBuf, syncDevice, rawBufSyncToDeviceMode}
 use kernel.metal.{metalCompileKernelOwned, metalDispatch, metalSync}
@@ -15,9 +15,9 @@ use kernel.codegen_cpu.{cpuCompileKernel, cpuDispatch, cpuCompileCount, cpuCache
 use kernel.codegen_cuda.emitCudaKernel
 use kernel.ad.{buildBackwardIR, checkDifferentiable}
 
-def gMslPipelines: Cell (StrMap (Ptr, ForeignPtr)) = cellNew(strMapNew())
+def gMslPipelines: Cell (Map String (Ptr, ForeignPtr)) = cellNew(mapNew())
 def gMslCacheEntries: Cell Int = cellNew(0)
-def gCudaKernels: Cell (StrMap Int64) = cellNew(strMapNew())
+def gCudaKernels: Cell (Map String Int64) = cellNew(mapNew())
 def gCudaCacheEntries: Cell Int = cellNew(0)
 def gCudaOwnedMods: Vec (Int, Int64) = vecNew()
 def gCacheMaxEntries: Int = 512
@@ -54,7 +54,7 @@ pub data CompiledKernel {
 
 pub def clearGpuKernelCaches(): Void = {
     metalSync();
-    cellSet(gMslPipelines, strMapNew());
+    cellSet(gMslPipelines, mapNew());
     cellSet(gMslCacheEntries, 0);
 
     let ci = cellNew(0);
@@ -69,11 +69,11 @@ pub def clearGpuKernelCaches(): Void = {
         cellSet(ci, cellGet(ci) + 1)
     };
     vecClear(gCudaOwnedMods);
-    cellSet(gCudaKernels, strMapNew());
+    cellSet(gCudaKernels, mapNew());
     cellSet(gCudaCacheEntries, 0)
 }
 
-def getOrCompileMetal(ir: KernelIR): (Option Ptr, Option ForeignPtr) = match strMapGet(cellGet(gMslPipelines), ir.signature) {
+def getOrCompileMetal(ir: KernelIR): (Option Ptr, Option ForeignPtr) = match mapGet(cellGet(gMslPipelines), ir.signature) {
     Some((pso, owner)) -> {
         cellSet(gMslCacheHits, cellGet(gMslCacheHits) + 1);
         (Some(pso), Some(owner))
@@ -81,13 +81,13 @@ def getOrCompileMetal(ir: KernelIR): (Option Ptr, Option ForeignPtr) = match str
     None -> {
         // Evict only the Metal lookup table; live CompiledKernels retain their ForeignPtr owner.
         if (cellGet(gMslCacheEntries) >= gCacheMaxEntries) {
-            cellSet(gMslPipelines, strMapNew());
+            cellSet(gMslPipelines, mapNew());
             cellSet(gMslCacheEntries, 0)
         } else ();
         let src = emitMslKernel(ir);
         match metalCompileKernelOwned(src, "k_main") {
             Some((pso, owner)) -> {
-                strMapInsert(cellGet(gMslPipelines), ir.signature, (pso, owner));
+                mapInsert(cellGet(gMslPipelines), ir.signature, (pso, owner));
                 cellSet(gMslCacheEntries, cellGet(gMslCacheEntries) + 1);
                 cellSet(gMslCompileCount, cellGet(gMslCompileCount) + 1);
                 (Some(pso), Some(owner))
@@ -99,7 +99,7 @@ def getOrCompileMetal(ir: KernelIR): (Option Ptr, Option ForeignPtr) = match str
 
 def getOrCompileCuda(devId: Int, ir: KernelIR): Int64 = {
     let key = intToStr(devId) + ":" + ir.signature;
-    match strMapGet(cellGet(gCudaKernels), key) {
+    match mapGet(cellGet(gCudaKernels), key) {
         Some(cuFn) -> {
             cellSet(gCudaCacheHits, cellGet(gCudaCacheHits) + 1);
             cuFn
@@ -107,13 +107,13 @@ def getOrCompileCuda(devId: Int, ir: KernelIR): Int64 = {
         None -> {
             // Evict only the CUDA lookup map; never unload modules while CompiledKernels may still hold cuFn.
             if (cellGet(gCudaCacheEntries) >= gCacheMaxEntries) {
-                cellSet(gCudaKernels, strMapNew());
+                cellSet(gCudaKernels, mapNew());
                 cellSet(gCudaCacheEntries, 0)
             } else ();
             let src = emitCudaKernel(ir);
             let (modH, cuFn) = cudaCompileKernelOwned(devId, src, "k_main");
             if (cuFn != intToI64(0)) {
-                strMapInsert(cellGet(gCudaKernels), key, cuFn);
+                mapInsert(cellGet(gCudaKernels), key, cuFn);
                 vecPush(gCudaOwnedMods, (devId, modH));
                 cellSet(gCudaCacheEntries, cellGet(gCudaCacheEntries) + 1);
                 cellSet(gCudaCompileCount, cellGet(gCudaCompileCount) + 1)

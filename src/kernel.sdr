@@ -1,5 +1,5 @@
 // Library root umbrella module (`kernel`).
-// Pulls in every submodule so `geisha check` typechecks the entire package.
+// Pulls in every submodule so `sidra check` typechecks the entire package.
 
 use kernel.device.{Device, Cpu, Metal, Cuda, autoDevice, syncDevice}
 use kernel.edsl.{ExprF, ExprI, ExprB, f32, i32, threadId, blockId, blockIdY, localId, warpReduceSum, warpReduceMax}

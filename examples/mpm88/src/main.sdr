@@ -1,6 +1,6 @@
-// Two-Body Neo-Hookean MPM88 Elastic Collision Demo on Apple Metal GPU (`examples/mpm88_demo.gsa`).
+// Two-Body Neo-Hookean MPM88 Elastic Collision Demo on Apple Metal GPU (`examples/mpm88_demo.sdr`).
 // Renders 90 frames (512x512) of two elastic jelly blocks colliding mid-air and bouncing off the floor.
-// Usage: geisha run examples/mpm88_demo.gsa <out_dir>
+// Usage: sidra run examples/mpm88_demo.sdr <out_dir>
 
 use std.generic
 use std.option.{Option, Some, None}

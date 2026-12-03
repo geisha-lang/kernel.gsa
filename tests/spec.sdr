@@ -1,4 +1,4 @@
-// Phase 1 Verification Suite for `kernel.gsa` (post-refactoring).
+// Phase 1 Verification Suite for `kernel.sdr` (post-refactoring).
 // Verifies Native CPU (multi-core `parTabulate` + C11 dylib) and Apple Metal (zero-C MSL):
 // 1. Shape-agnostic & scalar-lifted zero-recompile caching + lossless 32-bit int uniform
 // 2. Concurrent float32 atomicAdd scatter-reduce (4096 threads -> exercises CPU multi-core path!)
@@ -66,7 +66,7 @@ def check(name: String, cond: Bool): Void =
 def approxEq(a: Float, b: Float, eps: Float): Bool = abs(a - b) <= eps
 
 // ============================================================================
-// Plain Geisha ADTs as GPU/CPU Structured Fields (zero magic channel indices!)
+// Plain Sidra ADTs as GPU/CPU Structured Fields (zero magic channel indices!)
 // ============================================================================
 
 data SimpleParticle : FieldElem {
@@ -389,17 +389,17 @@ def runMpm88(dev: Device, layout: LayoutKind, nSteps: Int): (Float, Float, Bool,
         let tid = threadId();
         let gx = tid / nGrid;
         let gy = modI(tid, i32(nGrid));
-        let cell: GridCell = read2(hg, gx, gy);
-        ifThen(gtF(cell.mass, f32(0.0)), () -> {
-            let vx = varNewF(cell.mv.x / cell.mass);
-            let vy = varNewF(cell.mv.y / cell.mass - dt * 9.8);
+        let gcell: GridCell = read2(hg, gx, gy);
+        ifThen(gtF(gcell.mass, f32(0.0)), () -> {
+            let vx = varNewF(gcell.mv.x / gcell.mass);
+            let vy = varNewF(gcell.mv.y / gcell.mass - dt * 9.8);
             let bound = i32(3);
             let hiB = i32(nGrid - 3);
             ifThen(andB(ltI(gx, bound), ltF(varGetF(vx), f32(0.0))), () -> varSetF(vx, f32(0.0)));
             ifThen(andB(geI(gx, hiB), gtF(varGetF(vx), f32(0.0))), () -> varSetF(vx, f32(0.0)));
             ifThen(andB(ltI(gy, bound), ltF(varGetF(vy), f32(0.0))), () -> varSetF(vy, f32(0.0)));
             ifThen(andB(geI(gy, hiB), gtF(varGetF(vy), f32(0.0))), () -> varSetF(vy, f32(0.0)));
-            write2(hg, gx, gy, GridCell { mv: vec2(varGetF(vx), varGetF(vy)), mass: cell.mass })
+            write2(hg, gx, gy, GridCell { mv: vec2(varGetF(vx), varGetF(vy)), mass: gcell.mass })
         })
     });
 
@@ -487,7 +487,7 @@ def runMpm88(dev: Device, layout: LayoutKind, nSteps: Int): (Float, Float, Bool,
 }
 
 // ============================================================================
-// Test 6 (M2): CUDA C Codegen + Zero-Copy External Buffer Bridge (`tensor.gsa`)
+// Test 6 (M2): CUDA C Codegen + Zero-Copy External Buffer Bridge (`tensor.sdr`)
 // ============================================================================
 
 def strContains(haystack: String, needle: String): Bool = {
@@ -517,8 +517,8 @@ def testCudaCodegen(): Void = {
         atomicAdd1F(h, i32(0), sharedReadF(sh, lid))
     });
     let ok = strContains(src, "extern \"C\" __global__ void k_main")
-          && strContains(src, "struct GsSc { unsigned int a[")
-          && strContains(src, "GsSc gs_sc")
+          && strContains(src, "struct SdrSc { unsigned int a[")
+          && strContains(src, "SdrSc sdr_sc")
           && strContains(src, "__shared__ float sh0[64];")
           && strContains(src, "__syncthreads();")
           && strContains(src, "atomicAdd(&b0[")
@@ -528,8 +528,8 @@ def testCudaCodegen(): Void = {
         let idx = threadId();
         write1F(h, idx, read1F(h, idx))
     });
-    let okNoSc = !strContains(noScSrc, "struct GsSc") && strContains(noScSrc, "const unsigned int* sc");
-    check("M2 CUDA C codegen (global, inline GsSc, __shared__, __syncthreads, atomicAdd, lossless sc)", ok && okNoSc)
+    let okNoSc = !strContains(noScSrc, "struct SdrSc") && strContains(noScSrc, "const unsigned int* sc");
+    check("M2 CUDA C codegen (global, inline SdrSc, __shared__, __syncthreads, atomicAdd, lossless sc)", ok && okNoSc)
 }
 
 def testZeroCopyExternalBridge(dev: Device, tag: String): Void = {
@@ -1340,7 +1340,7 @@ def testTileMmaAndSoftmax(dev: Device, tag: String): Void = {
 }
 
 def main(): Void = {
-    printLn("=== kernel.gsa M1 + M2 + M3 Test Suite ===");
+    printLn("=== kernel.sdr M1 + M2 + M3 Test Suite ===");
     testCudaCodegen();
     testCudaExternalLazyHostMirror();
 

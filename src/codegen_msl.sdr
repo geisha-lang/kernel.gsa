@@ -43,10 +43,10 @@ verified def emitMslRVal(sb: StringBuf, rv: RVal): Void = match rv {
     RvScalarI32(s) -> { bufPushStr(sb, "as_type<int>(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
     RvLitI32(v) -> bufPushStr(sb, intToStr(v)),
     RvLitBool(v) -> bufPushStr(sb, if (v) "true" else "false"),
-    RvThreadId -> bufPushStr(sb, "int(gs_tid)"),
-    RvBlockId -> bufPushStr(sb, "int(gs_bid)"),
-    RvBlockIdY -> bufPushStr(sb, "int(gs_bidy)"),
-    RvLocalId -> bufPushStr(sb, "int(gs_lid)"),
+    RvThreadId -> bufPushStr(sb, "int(sdr_tid)"),
+    RvBlockId -> bufPushStr(sb, "int(sdr_bid)"),
+    RvBlockIdY -> bufPushStr(sb, "int(sdr_bidy)"),
+    RvLocalId -> bufPushStr(sb, "int(sdr_lid)"),
     RvGridDim -> bufPushStr(sb, "int(dims[0])"),
     RvGridDimY -> bufPushStr(sb, "int(dims[2])"),
     RvBlockDim -> bufPushStr(sb, "int(dims[1])"),
@@ -186,7 +186,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                     pushIndent(sb, depth);
                     match (op, ty) {
                         (AtomAdd, TyF32) -> {
-                            bufPushStr(sb, "gs_atomic_add_f32(&b"); bufPushStr(sb, intToStr(slot));
+                            bufPushStr(sb, "sdr_atomic_add_f32(&b"); bufPushStr(sb, intToStr(slot));
                             bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
                             bufPushStr(sb, "], v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n")
                         },
@@ -205,7 +205,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                             bufPushStr(sb, ", memory_order_relaxed);\n")
                         },
                         _ -> {
-                            bufPushStr(sb, "gs_atomic_add_f32(&b"); bufPushStr(sb, intToStr(slot));
+                            bufPushStr(sb, "sdr_atomic_add_f32(&b"); bufPushStr(sb, intToStr(slot));
                             bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
                             bufPushStr(sb, "], v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n")
                         },
@@ -257,7 +257,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                     let (r, c, ty) = mslTileInfo(tiles, tid);
                     let castVal = if (ty == TyF16) "half(v" + intToStr(valId) + ")" else "v" + intToStr(valId);
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = int(gs_lid); _i < "); bufPushStr(sb, intToStr(r * c));
+                    bufPushStr(sb, "for (int _i = int(sdr_lid); _i < "); bufPushStr(sb, intToStr(r * c));
                     bufPushStr(sb, "; _i += int(dims[1])) t"); bufPushStr(sb, intToStr(tid));
                     bufPushStr(sb, "[_i] = "); bufPushStr(sb, castVal); bufPushStr(sb, ";\n");
                     pushIndent(sb, depth);
@@ -266,7 +266,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                 STileLoad(tid, slot, bty, ro, co, st, vr, vc, pv) -> {
                     let (r, c, tty) = mslTileInfo(tiles, tid);
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = int(gs_lid); _i < "); bufPushStr(sb, intToStr(r * c));
+                    bufPushStr(sb, "for (int _i = int(sdr_lid); _i < "); bufPushStr(sb, intToStr(r * c));
                     bufPushStr(sb, "; _i += int(dims[1])) {\n");
                     pushIndent(sb, depth + 1);
                     bufPushStr(sb, "int _r = _i / "); bufPushStr(sb, intToStr(c));
@@ -291,7 +291,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                 STileStore(tid, slot, bty, ro, co, st, vr, vc) -> {
                     let (r, c, _) = mslTileInfo(tiles, tid);
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = int(gs_lid); _i < "); bufPushStr(sb, intToStr(r * c));
+                    bufPushStr(sb, "for (int _i = int(sdr_lid); _i < "); bufPushStr(sb, intToStr(r * c));
                     bufPushStr(sb, "; _i += int(dims[1])) {\n");
                     pushIndent(sb, depth + 1);
                     bufPushStr(sb, "int _r = _i / "); bufPushStr(sb, intToStr(c));
@@ -323,7 +323,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                         let aSg = if (aty == TyF16) "simdgroup_half8x8" else "simdgroup_float8x8";
                         let bSg = if (bty == TyF16) "simdgroup_half8x8" else "simdgroup_float8x8";
                         pushIndent(sb, depth);
-                        bufPushStr(sb, "if (gs_lid < 32) {\n");
+                        bufPushStr(sb, "if (sdr_lid < 32) {\n");
                         pushIndent(sb, depth + 1);
                         bufPushStr(sb, "for (int _ii = 0; _ii < "); bufPushStr(sb, intToStr(m)); bufPushStr(sb, "; _ii += 8) ");
                         bufPushStr(sb, "for (int _jj = 0; _jj < "); bufPushStr(sb, intToStr(n2)); bufPushStr(sb, "; _jj += 8) {\n");
@@ -359,7 +359,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                         bufPushStr(sb, "}\n")
                     } else {
                         pushIndent(sb, depth);
-                        bufPushStr(sb, "for (int _i = int(gs_lid); _i < "); bufPushStr(sb, intToStr(m * n2));
+                        bufPushStr(sb, "for (int _i = int(sdr_lid); _i < "); bufPushStr(sb, intToStr(m * n2));
                         bufPushStr(sb, "; _i += int(dims[1])) {\n");
                         pushIndent(sb, depth + 1);
                         bufPushStr(sb, "int _r = _i / "); bufPushStr(sb, intToStr(n2));
@@ -382,7 +382,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                     let (rows, cols, tty) = mslTileInfo(tiles, d);
                     let expr = mslTileBinExpr(op, "float(t" + intToStr(l) + "[_i])", "float(t" + intToStr(r) + "[_i])");
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = int(gs_lid); _i < "); bufPushStr(sb, intToStr(rows * cols));
+                    bufPushStr(sb, "for (int _i = int(sdr_lid); _i < "); bufPushStr(sb, intToStr(rows * cols));
                     bufPushStr(sb, "; _i += int(dims[1])) t"); bufPushStr(sb, intToStr(d)); bufPushStr(sb, "[_i] = ");
                     bufPushStr(sb, if (tty == TyF16) "half(" + expr + ")" else expr); bufPushStr(sb, ";\n");
                     pushIndent(sb, depth);
@@ -392,7 +392,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                     let (rows, cols, tty) = mslTileInfo(tiles, d);
                     let expr = mslTileBinExpr(op, "float(t" + intToStr(l) + "[_i])", "v" + intToStr(s));
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = int(gs_lid); _i < "); bufPushStr(sb, intToStr(rows * cols));
+                    bufPushStr(sb, "for (int _i = int(sdr_lid); _i < "); bufPushStr(sb, intToStr(rows * cols));
                     bufPushStr(sb, "; _i += int(dims[1])) t"); bufPushStr(sb, intToStr(d)); bufPushStr(sb, "[_i] = ");
                     bufPushStr(sb, if (tty == TyF16) "half(" + expr + ")" else expr); bufPushStr(sb, ";\n");
                     pushIndent(sb, depth);
@@ -411,7 +411,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                         _ -> srcExpr,
                     };
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = int(gs_lid); _i < "); bufPushStr(sb, intToStr(rows * cols));
+                    bufPushStr(sb, "for (int _i = int(sdr_lid); _i < "); bufPushStr(sb, intToStr(rows * cols));
                     bufPushStr(sb, "; _i += int(dims[1])) t"); bufPushStr(sb, intToStr(d)); bufPushStr(sb, "[_i] = ");
                     bufPushStr(sb, if (tty == TyF16) "half(" + uExpr + ")" else uExpr); bufPushStr(sb, ";\n");
                     pushIndent(sb, depth);
@@ -420,7 +420,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                 STileRowReduce(isMax, d, s) -> {
                     let (rows, cols, _) = mslTileInfo(tiles, s);
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _r = int(gs_lid); _r < "); bufPushStr(sb, intToStr(rows));
+                    bufPushStr(sb, "for (int _r = int(sdr_lid); _r < "); bufPushStr(sb, intToStr(rows));
                     bufPushStr(sb, "; _r += int(dims[1])) {\n");
                     pushIndent(sb, depth + 1);
                     if (isMax) {
@@ -444,7 +444,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
                 STileRowBin(op, d, l, r) -> {
                     let (rows, cols, _) = mslTileInfo(tiles, d);
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = int(gs_lid); _i < "); bufPushStr(sb, intToStr(rows * cols));
+                    bufPushStr(sb, "for (int _i = int(sdr_lid); _i < "); bufPushStr(sb, intToStr(rows * cols));
                     bufPushStr(sb, "; _i += int(dims[1])) {\n");
                     pushIndent(sb, depth + 1);
                     bufPushStr(sb, "int _r = _i / "); bufPushStr(sb, intToStr(cols)); bufPushStr(sb, ";\n");
@@ -467,7 +467,7 @@ verified def emitMslStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, d
 pub verified def emitMslKernel(ir: KernelIR): String = {
     let sb = bufNew();
     bufPushStr(sb, "#include <metal_stdlib>\nusing namespace metal;\n");
-    bufPushStr(sb, "static inline void gs_atomic_add_f32(device float* ptr, float val) {\n");
+    bufPushStr(sb, "static inline void sdr_atomic_add_f32(device float* ptr, float val) {\n");
     bufPushStr(sb, "  device atomic_uint* addr = reinterpret_cast<device atomic_uint*>(ptr);\n");
     bufPushStr(sb, "  uint expected = atomic_load_explicit(addr, memory_order_relaxed);\n");
     bufPushStr(sb, "  while (true) {\n");
@@ -490,14 +490,14 @@ pub verified def emitMslKernel(ir: KernelIR): String = {
     };
     bufPushStr(sb, "  constant uint* sc [[buffer("); bufPushStr(sb, intToStr(nb)); bufPushStr(sb, ")]],\n");
     bufPushStr(sb, "  constant int* dims [[buffer("); bufPushStr(sb, intToStr(nb + 1)); bufPushStr(sb, ")]],\n");
-    bufPushStr(sb, "  uint3 gs_tid3 [[thread_position_in_grid]],\n");
-    bufPushStr(sb, "  uint3 gs_bid3 [[threadgroup_position_in_grid]],\n");
-    bufPushStr(sb, "  uint3 gs_lid3 [[thread_position_in_threadgroup]]) {\n");
-    bufPushStr(sb, "  uint gs_tid = gs_tid3.x; uint gs_bid = gs_bid3.x; uint gs_bidy = gs_bid3.y; uint gs_lid = gs_lid3.x;\n");
+    bufPushStr(sb, "  uint3 sdr_tid3 [[thread_position_in_grid]],\n");
+    bufPushStr(sb, "  uint3 sdr_bid3 [[threadgroup_position_in_grid]],\n");
+    bufPushStr(sb, "  uint3 sdr_lid3 [[thread_position_in_threadgroup]]) {\n");
+    bufPushStr(sb, "  uint sdr_tid = sdr_tid3.x; uint sdr_bid = sdr_bid3.x; uint sdr_bidy = sdr_bid3.y; uint sdr_lid = sdr_lid3.x;\n");
 
     match ir.launchMode {
-        LaunchElements -> bufPushStr(sb, "  if (int(gs_tid) >= dims[0]) return;\n"),
-        LaunchBlocks(_) -> bufPushStr(sb, "  if (int(gs_bid) >= dims[0] || int(gs_bidy) >= dims[2]) return;\n"),
+        LaunchElements -> bufPushStr(sb, "  if (int(sdr_tid) >= dims[0]) return;\n"),
+        LaunchBlocks(_) -> bufPushStr(sb, "  if (int(sdr_bid) >= dims[0] || int(sdr_bidy) >= dims[2]) return;\n"),
     };
 
     let ns = vecLen(ir.sharedDecls);

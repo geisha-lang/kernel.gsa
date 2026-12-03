@@ -43,15 +43,15 @@ verified def emitCudaRVal(sb: StringBuf, rv: RVal): Void = match rv {
     RvScalarI32(s) -> { bufPushStr(sb, "(int)(sc["); bufPushStr(sb, intToStr(s)); bufPushStr(sb, "])") },
     RvLitI32(v) -> bufPushStr(sb, intToStr(v)),
     RvLitBool(v) -> bufPushStr(sb, if (v) "true" else "false"),
-    RvThreadId -> bufPushStr(sb, "gs_tid"),
-    RvBlockId -> bufPushStr(sb, "gs_bid"),
-    RvBlockIdY -> bufPushStr(sb, "gs_bidy"),
-    RvLocalId -> bufPushStr(sb, "gs_lid"),
+    RvThreadId -> bufPushStr(sb, "sdr_tid"),
+    RvBlockId -> bufPushStr(sb, "sdr_bid"),
+    RvBlockIdY -> bufPushStr(sb, "sdr_bidy"),
+    RvLocalId -> bufPushStr(sb, "sdr_lid"),
     RvGridDim -> bufPushStr(sb, "grid_x"),
     RvGridDimY -> bufPushStr(sb, "grid_y"),
     RvBlockDim -> bufPushStr(sb, "block_size"),
-    RvWarpReduceSum(a) -> { bufPushStr(sb, "gs_warp_sum(v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, ")") },
-    RvWarpReduceMax(a) -> { bufPushStr(sb, "gs_warp_max(v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, ")") },
+    RvWarpReduceSum(a) -> { bufPushStr(sb, "sdr_warp_sum(v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, ")") },
+    RvWarpReduceMax(a) -> { bufPushStr(sb, "sdr_warp_max(v"); bufPushStr(sb, intToStr(a)); bufPushStr(sb, ")") },
     RvUnary(op, a) -> {
         let va = "v" + intToStr(a);
         match op {
@@ -112,11 +112,11 @@ verified def emitCudaRVal(sb: StringBuf, rv: RVal): Void = match rv {
     RvLoadLocal(vid) -> { bufPushStr(sb, "l"); bufPushStr(sb, intToStr(vid)) },
     RvLoadBuf(slot, ty, idx) -> match ty {
         TyF16 -> {
-            bufPushStr(sb, "gs_f16_to_f32(b"); bufPushStr(sb, intToStr(slot));
+            bufPushStr(sb, "sdr_f16_to_f32(b"); bufPushStr(sb, intToStr(slot));
             bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "])")
         },
         TyBF16 -> {
-            bufPushStr(sb, "gs_bf16_to_f32(b"); bufPushStr(sb, intToStr(slot));
+            bufPushStr(sb, "sdr_bf16_to_f32(b"); bufPushStr(sb, intToStr(slot));
             bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, "])")
         },
         _ -> {
@@ -171,8 +171,8 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                     bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
                     bufPushStr(sb, "[v"); bufPushStr(sb, intToStr(idx));
                     match ty {
-                        TyF16 -> { bufPushStr(sb, "] = gs_f32_to_f16(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n") },
-                        TyBF16 -> { bufPushStr(sb, "] = gs_f32_to_bf16(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n") },
+                        TyF16 -> { bufPushStr(sb, "] = sdr_f32_to_f16(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n") },
+                        TyBF16 -> { bufPushStr(sb, "] = sdr_f32_to_bf16(v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ");\n") },
                         _ -> { bufPushStr(sb, "] = v"); bufPushStr(sb, intToStr(valId)); bufPushStr(sb, ";\n") },
                     }
                 },
@@ -243,7 +243,7 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                     let (r, c, ty) = cudaTileInfo(tiles, tid);
                     let castVal = if (ty == TyF16) "__float2half(v" + intToStr(valId) + ")" else "v" + intToStr(valId);
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = gs_lid; _i < "); bufPushStr(sb, intToStr(r * c));
+                    bufPushStr(sb, "for (int _i = sdr_lid; _i < "); bufPushStr(sb, intToStr(r * c));
                     bufPushStr(sb, "; _i += block_size) t"); bufPushStr(sb, intToStr(tid));
                     bufPushStr(sb, "[_i] = "); bufPushStr(sb, castVal); bufPushStr(sb, ";\n");
                     pushIndent(sb, depth);
@@ -252,7 +252,7 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                 STileLoad(tid, slot, bty, ro, co, st, vr, vc, pv) -> {
                     let (r, c, tty) = cudaTileInfo(tiles, tid);
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = gs_lid; _i < "); bufPushStr(sb, intToStr(r * c));
+                    bufPushStr(sb, "for (int _i = sdr_lid; _i < "); bufPushStr(sb, intToStr(r * c));
                     bufPushStr(sb, "; _i += block_size) {\n");
                     pushIndent(sb, depth + 1);
                     bufPushStr(sb, "int _r = _i / "); bufPushStr(sb, intToStr(c));
@@ -261,8 +261,8 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                     bufPushStr(sb, "int _gr = v"); bufPushStr(sb, intToStr(ro));
                     bufPushStr(sb, " + _r; int _gc = v"); bufPushStr(sb, intToStr(co)); bufPushStr(sb, " + _c;\n");
                     let rawLoad = match bty {
-                        TyF16 -> "gs_f16_to_f32(b" + intToStr(slot) + "[_gr * v" + intToStr(st) + " + _gc])",
-                        TyBF16 -> "gs_bf16_to_f32(b" + intToStr(slot) + "[_gr * v" + intToStr(st) + " + _gc])",
+                        TyF16 -> "sdr_f16_to_f32(b" + intToStr(slot) + "[_gr * v" + intToStr(st) + " + _gc])",
+                        TyBF16 -> "sdr_bf16_to_f32(b" + intToStr(slot) + "[_gr * v" + intToStr(st) + " + _gc])",
                         _ -> "b" + intToStr(slot) + "[_gr * v" + intToStr(st) + " + _gc]",
                     };
                     let valExpr = "((_gr >= 0 && _gr < v" + intToStr(vr) + " && _gc >= 0 && _gc < v" + intToStr(vc) + ") ? " + rawLoad + " : v" + intToStr(pv) + ")";
@@ -277,7 +277,7 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                 STileStore(tid, slot, bty, ro, co, st, vr, vc) -> {
                     let (r, c, tty) = cudaTileInfo(tiles, tid);
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = gs_lid; _i < "); bufPushStr(sb, intToStr(r * c));
+                    bufPushStr(sb, "for (int _i = sdr_lid; _i < "); bufPushStr(sb, intToStr(r * c));
                     bufPushStr(sb, "; _i += block_size) {\n");
                     pushIndent(sb, depth + 1);
                     bufPushStr(sb, "int _r = _i / "); bufPushStr(sb, intToStr(c));
@@ -290,8 +290,8 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                     bufPushStr(sb, " && _gc >= 0 && _gc < v"); bufPushStr(sb, intToStr(vc)); bufPushStr(sb, ") ");
                     let srcF = if (tty == TyF16) "__half2float(t" + intToStr(tid) + "[_i])" else "t" + intToStr(tid) + "[_i]";
                     let storeExpr = match bty {
-                        TyF16 -> "gs_f32_to_f16(" + srcF + ")",
-                        TyBF16 -> "gs_f32_to_bf16(" + srcF + ")",
+                        TyF16 -> "sdr_f32_to_f16(" + srcF + ")",
+                        TyBF16 -> "sdr_f32_to_bf16(" + srcF + ")",
                         _ -> srcF,
                     };
                     bufPushStr(sb, "b"); bufPushStr(sb, intToStr(slot));
@@ -307,7 +307,7 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                     let (_, n2, bty) = cudaTileInfo(tiles, b2);
                     if (m % 16 == 0 && n2 % 16 == 0 && k % 16 == 0 && aty == TyF16 && bty == TyF16) {
                         pushIndent(sb, depth);
-                        bufPushStr(sb, "if (gs_lid < 32) {\n");
+                        bufPushStr(sb, "if (sdr_lid < 32) {\n");
                         pushIndent(sb, depth + 1);
                         bufPushStr(sb, "for (int _ii = 0; _ii < "); bufPushStr(sb, intToStr(m)); bufPushStr(sb, "; _ii += 16) ");
                         bufPushStr(sb, "for (int _jj = 0; _jj < "); bufPushStr(sb, intToStr(n2)); bufPushStr(sb, "; _jj += 16) {\n");
@@ -347,7 +347,7 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                         let aRead = if (aty == TyF16) "__half2float(t" + intToStr(a) else "(t" + intToStr(a);
                         let bRead = if (bty == TyF16) "__half2float(t" + intToStr(b2) else "(t" + intToStr(b2);
                         pushIndent(sb, depth);
-                        bufPushStr(sb, "for (int _i = gs_lid; _i < "); bufPushStr(sb, intToStr(m * n2));
+                        bufPushStr(sb, "for (int _i = sdr_lid; _i < "); bufPushStr(sb, intToStr(m * n2));
                         bufPushStr(sb, "; _i += block_size) {\n");
                         pushIndent(sb, depth + 1);
                         bufPushStr(sb, "int _r = _i / "); bufPushStr(sb, intToStr(n2));
@@ -372,7 +372,7 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                     let rF = if (tty == TyF16) "__half2float(t" + intToStr(r) + "[_i])" else "t" + intToStr(r) + "[_i]";
                     let expr = cudaTileBinExpr(op, lF, rF);
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = gs_lid; _i < "); bufPushStr(sb, intToStr(rows * cols));
+                    bufPushStr(sb, "for (int _i = sdr_lid; _i < "); bufPushStr(sb, intToStr(rows * cols));
                     bufPushStr(sb, "; _i += block_size) t"); bufPushStr(sb, intToStr(d)); bufPushStr(sb, "[_i] = ");
                     bufPushStr(sb, if (tty == TyF16) "__float2half(" + expr + ")" else expr); bufPushStr(sb, ";\n");
                     pushIndent(sb, depth);
@@ -384,7 +384,7 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                     let lF = if (lty == TyF16) "__half2float(t" + intToStr(l) + "[_i])" else "t" + intToStr(l) + "[_i]";
                     let expr = cudaTileBinExpr(op, lF, "v" + intToStr(s));
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = gs_lid; _i < "); bufPushStr(sb, intToStr(rows * cols));
+                    bufPushStr(sb, "for (int _i = sdr_lid; _i < "); bufPushStr(sb, intToStr(rows * cols));
                     bufPushStr(sb, "; _i += block_size) t"); bufPushStr(sb, intToStr(d)); bufPushStr(sb, "[_i] = ");
                     bufPushStr(sb, if (tty == TyF16) "__float2half(" + expr + ")" else expr); bufPushStr(sb, ";\n");
                     pushIndent(sb, depth);
@@ -403,7 +403,7 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                         _ -> srcExpr,
                     };
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = gs_lid; _i < "); bufPushStr(sb, intToStr(rows * cols));
+                    bufPushStr(sb, "for (int _i = sdr_lid; _i < "); bufPushStr(sb, intToStr(rows * cols));
                     bufPushStr(sb, "; _i += block_size) t"); bufPushStr(sb, intToStr(d)); bufPushStr(sb, "[_i] = ");
                     bufPushStr(sb, if (tty == TyF16) "__float2half(" + uExpr + ")" else uExpr); bufPushStr(sb, ";\n");
                     pushIndent(sb, depth);
@@ -412,7 +412,7 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                 STileRowReduce(isMax, d, s) -> {
                     let (rows, cols, _) = cudaTileInfo(tiles, s);
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _r = gs_lid; _r < "); bufPushStr(sb, intToStr(rows));
+                    bufPushStr(sb, "for (int _r = sdr_lid; _r < "); bufPushStr(sb, intToStr(rows));
                     bufPushStr(sb, "; _r += block_size) {\n");
                     pushIndent(sb, depth + 1);
                     if (isMax) {
@@ -436,7 +436,7 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
                 STileRowBin(op, d, l, r) -> {
                     let (rows, cols, _) = cudaTileInfo(tiles, d);
                     pushIndent(sb, depth);
-                    bufPushStr(sb, "for (int _i = gs_lid; _i < "); bufPushStr(sb, intToStr(rows * cols));
+                    bufPushStr(sb, "for (int _i = sdr_lid; _i < "); bufPushStr(sb, intToStr(rows * cols));
                     bufPushStr(sb, "; _i += block_size) {\n");
                     pushIndent(sb, depth + 1);
                     bufPushStr(sb, "int _r = _i / "); bufPushStr(sb, intToStr(cols)); bufPushStr(sb, ";\n");
@@ -459,15 +459,15 @@ verified def emitCudaStmts(sb: StringBuf, stmts: Vec Stmt, tiles: Vec TileDecl, 
 pub verified def emitCudaKernel(ir: KernelIR): String = {
     let sb = bufNew();
     if (ir.hasTiles) bufPushStr(sb, "#include <mma.h>\n") else ();
-    bufPushStr(sb, "static __device__ inline float gs_bf16_to_f32(unsigned short h) { return __uint_as_float(((unsigned int)h) << 16); }\n");
-    bufPushStr(sb, "static __device__ inline unsigned short gs_f32_to_bf16(float f) { unsigned int u = __float_as_uint(f); return (unsigned short)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16); }\n");
-    bufPushStr(sb, "static __device__ inline float gs_f16_to_f32(unsigned short h) { unsigned int s = (unsigned int)(h & 0x8000u) << 16; unsigned int e = (h >> 10) & 0x1Fu; unsigned int m = h & 0x3FFu; if (e == 0) { if (m == 0) return __uint_as_float(s); unsigned int ne = 113u; while ((m & 0x400u) == 0u) { m <<= 1; ne -= 1u; } m &= 0x3FFu; return __uint_as_float(s | (ne << 23) | (m << 13)); } if (e == 31) return __uint_as_float(s | 0x7F800000u | (m << 13)); return __uint_as_float(s | ((e + 112u) << 23) | (m << 13)); }\n");
-    bufPushStr(sb, "static __device__ inline unsigned short gs_f32_to_f16(float f) { unsigned int u = __float_as_uint(f); unsigned int s = (u >> 16) & 0x8000u; unsigned int exp = (u >> 23) & 0xFFu; unsigned int m = u & 0x7FFFFFu; if (exp == 255u) return (unsigned short)(s | 0x7C00u | (m ? ((m >> 13) | 1u) : 0u)); int e = (int)exp - 127 + 15; if (e >= 31) return (unsigned short)(s | 0x7C00u); if (e <= 0) { if (e < -10) return (unsigned short)s; unsigned int mm = m | 0x800000u; int sh = 14 - e; unsigned int hb = 1u << (sh - 1); unsigned int rem = mm & ((1u << sh) - 1u); unsigned int r = mm >> sh; if (rem > hb || (rem == hb && (r & 1u))) r += 1u; return (unsigned short)(s | r); } unsigned int rem = m & 0x1FFFu; unsigned int r = m >> 13; if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) r += 1u; return (unsigned short)(s | (((unsigned int)e << 10) + r)); }\n");
-    bufPushStr(sb, "static __device__ inline float gs_warp_sum(float v) { unsigned int mask = __activemask(); for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(mask, v, o); return __shfl_sync(mask, v, 0); }\n");
-    bufPushStr(sb, "static __device__ inline float gs_warp_max(float v) { unsigned int mask = __activemask(); for (int o = 16; o > 0; o >>= 1) { float x = __shfl_down_sync(mask, v, o); if (x > v) v = x; } return __shfl_sync(mask, v, 0); }\n\n");
+    bufPushStr(sb, "static __device__ inline float sdr_bf16_to_f32(unsigned short h) { return __uint_as_float(((unsigned int)h) << 16); }\n");
+    bufPushStr(sb, "static __device__ inline unsigned short sdr_f32_to_bf16(float f) { unsigned int u = __float_as_uint(f); return (unsigned short)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16); }\n");
+    bufPushStr(sb, "static __device__ inline float sdr_f16_to_f32(unsigned short h) { unsigned int s = (unsigned int)(h & 0x8000u) << 16; unsigned int e = (h >> 10) & 0x1Fu; unsigned int m = h & 0x3FFu; if (e == 0) { if (m == 0) return __uint_as_float(s); unsigned int ne = 113u; while ((m & 0x400u) == 0u) { m <<= 1; ne -= 1u; } m &= 0x3FFu; return __uint_as_float(s | (ne << 23) | (m << 13)); } if (e == 31) return __uint_as_float(s | 0x7F800000u | (m << 13)); return __uint_as_float(s | ((e + 112u) << 23) | (m << 13)); }\n");
+    bufPushStr(sb, "static __device__ inline unsigned short sdr_f32_to_f16(float f) { unsigned int u = __float_as_uint(f); unsigned int s = (u >> 16) & 0x8000u; unsigned int exp = (u >> 23) & 0xFFu; unsigned int m = u & 0x7FFFFFu; if (exp == 255u) return (unsigned short)(s | 0x7C00u | (m ? ((m >> 13) | 1u) : 0u)); int e = (int)exp - 127 + 15; if (e >= 31) return (unsigned short)(s | 0x7C00u); if (e <= 0) { if (e < -10) return (unsigned short)s; unsigned int mm = m | 0x800000u; int sh = 14 - e; unsigned int hb = 1u << (sh - 1); unsigned int rem = mm & ((1u << sh) - 1u); unsigned int r = mm >> sh; if (rem > hb || (rem == hb && (r & 1u))) r += 1u; return (unsigned short)(s | r); } unsigned int rem = m & 0x1FFFu; unsigned int r = m >> 13; if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) r += 1u; return (unsigned short)(s | (((unsigned int)e << 10) + r)); }\n");
+    bufPushStr(sb, "static __device__ inline float sdr_warp_sum(float v) { unsigned int mask = __activemask(); for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(mask, v, o); return __shfl_sync(mask, v, 0); }\n");
+    bufPushStr(sb, "static __device__ inline float sdr_warp_max(float v) { unsigned int mask = __activemask(); for (int o = 16; o > 0; o >>= 1) { float x = __shfl_down_sync(mask, v, o); if (x > v) v = x; } return __shfl_sync(mask, v, 0); }\n\n");
     let inlineSc = ir.numScalars > 0 && ir.numScalars <= 64;
     if (inlineSc) {
-        bufPushStr(sb, "struct GsSc { unsigned int a[");
+        bufPushStr(sb, "struct SdrSc { unsigned int a[");
         bufPushStr(sb, intToStr(ir.numScalars));
         bufPushStr(sb, "]; };\n")
     } else ();
@@ -484,20 +484,20 @@ pub verified def emitCudaKernel(ir: KernelIR): String = {
         bufPushStr(sb, "* b"); bufPushStr(sb, intToStr(idx)); bufPushStr(sb, ",\n");
         cellSet(i, idx + 1)
     };
-    if (inlineSc) bufPushStr(sb, "  GsSc gs_sc,\n")
+    if (inlineSc) bufPushStr(sb, "  SdrSc sdr_sc,\n")
     else bufPushStr(sb, "  const unsigned int* sc,\n");
     bufPushStr(sb, "  int grid_x,\n");
     bufPushStr(sb, "  int grid_y,\n");
     bufPushStr(sb, "  int block_size) {\n");
-    if (inlineSc) bufPushStr(sb, "  const unsigned int* sc = gs_sc.a;\n") else ();
-    bufPushStr(sb, "  int gs_bid = (int)blockIdx.x;\n");
-    bufPushStr(sb, "  int gs_bidy = (int)blockIdx.y;\n");
-    bufPushStr(sb, "  int gs_lid = (int)threadIdx.x;\n");
-    bufPushStr(sb, "  int gs_tid = gs_bid * (int)blockDim.x + gs_lid;\n");
+    if (inlineSc) bufPushStr(sb, "  const unsigned int* sc = sdr_sc.a;\n") else ();
+    bufPushStr(sb, "  int sdr_bid = (int)blockIdx.x;\n");
+    bufPushStr(sb, "  int sdr_bidy = (int)blockIdx.y;\n");
+    bufPushStr(sb, "  int sdr_lid = (int)threadIdx.x;\n");
+    bufPushStr(sb, "  int sdr_tid = sdr_bid * (int)blockDim.x + sdr_lid;\n");
 
     match ir.launchMode {
-        LaunchElements -> bufPushStr(sb, "  if (gs_tid >= grid_x) return;\n"),
-        LaunchBlocks(_) -> bufPushStr(sb, "  if (gs_bid >= grid_x || gs_bidy >= grid_y) return;\n"),
+        LaunchElements -> bufPushStr(sb, "  if (sdr_tid >= grid_x) return;\n"),
+        LaunchBlocks(_) -> bufPushStr(sb, "  if (sdr_bid >= grid_x || sdr_bidy >= grid_y) return;\n"),
     };
 
     let ns = vecLen(ir.sharedDecls);

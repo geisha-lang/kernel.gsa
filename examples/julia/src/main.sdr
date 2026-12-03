@@ -1,6 +1,6 @@
-// Animated Julia Set Fractal Demo on Apple Metal GPU (`examples/julia_demo.gsa`).
+// Animated Julia Set Fractal Demo on Apple Metal GPU (`examples/julia_demo.sdr`).
 // Renders 90 frames (512x512) of c = 0.7885 * exp(i * theta) with smooth cosine rainbow palette.
-// Usage: geisha run examples/julia_demo.gsa <out_dir>
+// Usage: sidra run examples/julia_demo.sdr <out_dir>
 
 use std.str.intToStr
 use std.math.{sin, cos}

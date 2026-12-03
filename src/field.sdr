@@ -1,6 +1,6 @@
 // Decoupled SNode Data Layout & Generic ADT Fields (`kernel.field`).
 //
-// Plain ADTs as structured GPU/CPU fields via Geisha's zero-keyword Generic deriving:
+// Plain ADTs as structured GPU/CPU fields via Sidra's zero-keyword Generic deriving:
 //   data Particle : FieldElem { x: Vec2, v: Vec2, c: Mat2, f: Mat2 }
 //
 // Supports 3 decoupled physical layouts with ZERO changes to kernel code:
@@ -8,7 +8,7 @@
 // - `AoS`    : Array of Structures (element-interleaved)
 // - `Morton` : 2D Z-order space-filling curve (cache-friendly 2D stencil locality)
 
-use std.generic
+use std.generic.{Unit, Prod, Field as GenField, Ctor as GenCtor}
 use std.option.Option
 use kernel.device.{
     Device, RawBuf, rawBufNew, rawBufNew16, rawBufFromExternal, rawBufFromExternalCuda, rawBufZero,
@@ -113,11 +113,19 @@ pub instance FieldElem Unit {
     def elemWrite(_: (Int, ExprF) -> Void, _: Cell Int, _: Unit): Void = ()
 }
 
-pub instance (FieldElem a) => FieldElem (Named a) {
-    def elemRead(loadCh: (Int) -> ExprF, ch: Cell Int): Named a =
-        Named("", elemRead(loadCh, ch))
-    def elemWrite(storeCh: (Int, ExprF) -> Void, ch: Cell Int, x: Named a): Void = match x {
-        Named(_, v) -> elemWrite(storeCh, ch, v),
+instance (FieldElem a) => FieldElem (GenField l a) {
+    def elemRead(loadCh: (Int) -> ExprF, ch: Cell Int): GenField l a =
+        GenField(elemRead(loadCh, ch))
+    def elemWrite(storeCh: (Int, ExprF) -> Void, ch: Cell Int, x: GenField l a): Void = match x {
+        GenField(v) -> elemWrite(storeCh, ch, v),
+    }
+}
+
+instance (FieldElem a) => FieldElem (GenCtor l a) {
+    def elemRead(loadCh: (Int) -> ExprF, ch: Cell Int): GenCtor l a =
+        GenCtor(elemRead(loadCh, ch))
+    def elemWrite(storeCh: (Int, ExprF) -> Void, ch: Cell Int, x: GenCtor l a): Void = match x {
+        GenCtor(v) -> elemWrite(storeCh, ch, v),
     }
 }
 
@@ -136,7 +144,7 @@ pub instance (FieldElem a, FieldElem b) => FieldElem (Prod a b) {
 }
 
 // ============================================================================
-// Scalar 1D / 2D Dense Fields + Zero-Copy External Views (for `tensor.gsa`)
+// Scalar 1D / 2D Dense Fields + Zero-Copy External Views (for `tensor.sdr`)
 // ============================================================================
 
 pub data FieldF {
